@@ -174,3 +174,31 @@ def test_the_processed_line_and_the_waterfall_do_not_depend_on_how_the_file_was_
         wd0 = V._load_waterfall(str(jsf_path), st, ground=True)
     assert np.array_equal(np.asarray(ln.img), np.asarray(ln0.img)) and np.array_equal(np.asarray(ln.level), np.asarray(ln0.level))
     assert np.array_equal(wd.img, wd0.img) and np.array_equal(wd.range_m, wd0.range_m) and np.array_equal(wd.time, wd0.time, equal_nan=True)
+
+
+def test_cli_mosaic_streamed_equals_load_all(jsf_path, tmp_path):
+    import numpy as np
+    import tifffile
+
+    from sidescan.cli import main
+
+    outs = []
+    for flag in ([], ["--load-all"]):
+        o = str(tmp_path / ("all" if flag else "streamed"))
+        assert main(["mosaic", str(jsf_path), "--stream", "LF", "--pixel", "0.25", "-o", o, *flag]) == 0
+        outs.append(tifffile.imread(o + ".tif"))
+    assert np.array_equal(outs[0], outs[1])  # the same picture, only the memory differs
+
+
+def test_cli_mosaic_streamed_with_stride_and_max_pings(jsf_path, tmp_path):
+    import numpy as np
+    import tifffile
+
+    from sidescan.cli import main
+
+    outs = []
+    for flag in ([], ["--load-all"]):
+        o = str(tmp_path / ("all" if flag else "streamed"))
+        assert main(["mosaic", str(jsf_path), "--stream", "HF", "--stride", "2", "--max-pings", "80", "--pixel", "0.5", "-o", o, *flag]) == 0
+        outs.append(tifffile.imread(o + ".tif"))
+    assert np.array_equal(outs[0], outs[1])

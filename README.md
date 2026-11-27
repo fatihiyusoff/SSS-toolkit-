@@ -676,7 +676,7 @@ zones the GUI passes the map's zone.
 
 ## Tests
 
-`python -m pytest` (496 tests: round-trip of both formats, XTF port reversal, resync/truncation, bottom pick, ground-range geometry, gain, UTM and its inverse, nav filter against known truth, lever arm, latency, outliers, mosaic geometry, GeoTIFF tags, CLI, bottom tracking and its editor, nadir transparency, slant-range waterfall, range lines and annotation, the measure tool, the four-side swipe, the lossless container and the result cache, the navigation file, contacts and their exports, trim, split and join, the export picture options, the contact picture and editor, contact naming, preferences and templates, the Contact Manager, smooth drawing, the faster line loading, the File Manager, the tiled quick-look, contacts on the waterfall, moving a contact target, the ID position, picking a contact from the map, the LF / HF names, streaming ingest and chunked conditioning, GeoTIFFs written tile by tile, the `--profile` table, the compiled-loop engine against the NumPy one, tiles built in parallel).
+`python -m pytest` (498 tests: round-trip of both formats, XTF port reversal, resync/truncation, bottom pick, ground-range geometry, gain, UTM and its inverse, nav filter against known truth, lever arm, latency, outliers, mosaic geometry, GeoTIFF tags, CLI, bottom tracking and its editor, nadir transparency, slant-range waterfall, range lines and annotation, the measure tool, the four-side swipe, the lossless container and the result cache, the navigation file, contacts and their exports, trim, split and join, the export picture options, the contact picture and editor, contact naming, preferences and templates, the Contact Manager, smooth drawing, the faster line loading, the File Manager, the tiled quick-look, contacts on the waterfall, moving a contact target, the ID position, picking a contact from the map, the LF / HF names, streaming ingest and chunked conditioning, GeoTIFFs written tile by tile, the `--profile` table, the compiled-loop engine against the NumPy one, tiles built in parallel).
 `demo/` holds generated sample files and output images.
 
 ## Where the time goes (`--profile`)
@@ -738,6 +738,14 @@ averaging and gain, so the picture is almost but not exactly the same: on the 40
 identical grey levels, 98 % within 3 levels, the mean difference 1 level (maximum 41, near edges and targets), the covered cells the
 same. There it cut the gain stage from 10.5 s to 6.1 s and the peak memory from 3.3 GB to 2.2 GB (one run each, so rough). Without the
 switch nothing changes. Judge the picture on one of your lines before using it for a deliverable.
+
+## The command-line mosaic reads the line in blocks
+
+`mosaic` (and `merge`) no longer read every ping into memory first. The file is read twice, first the headers, then the pings of the
+chosen stream in blocks that are conditioned as they come, so the slant-range data of the whole line never exists at once (what the
+window already did). The GeoTIFF is the same, byte for byte (tested, and on the L300 line); only the memory differs. On the sandbox's
+L300 line the peak went from 3.3 GB to 2.2 GB, and with `--fast-gain` from 2.4 GB to 1.1 GB. `--load-all` reads every ping first, the
+old way; `--all` (non side scan subsystems) does too.
 
 ## LF and HF instead of sub20 and sub21
 

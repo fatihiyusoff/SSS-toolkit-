@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 from collections import Counter, defaultdict
+from types import SimpleNamespace
 from typing import List, Optional
 
 import numpy as np
@@ -614,16 +615,36 @@ def _use_tiled(args, port, track) -> bool:
     return bool(cells > TILED_AUTO_CELLS)
 
 
-def cmd_mosaic(args) -> int:
-    fmt = detect_format(args.file)
+def _load_conditioned(args, path: str, bin_m=None):
+    """The conditioned ground-range waterfalls of one line and its altitude: ``(port, stbd, alt)``.
+
+    Normally the file is read in two passes (headers, then the pings of the chosen stream in blocks) and conditioned block by block,
+    so the whole line never exists as samples in memory (the waterfalls are the same, bit for bit; see :mod:`sidescan.streaming`).
+    ``--load-all`` (and ``--all``, which adds the non side scan subsystems) read every ping first instead."""
+    from .gain import condition_streamed
+    from .processing import plan_waterfalls
+    from .streaming import open_source
+
+    fmt = detect_format(path)
+    if not getattr(args, "load_all", False) and not (fmt == "jsf" and args.all):
+        with profiling.stage("read headers"):
+            src = open_source(path)
+            plan = plan_waterfalls(src.heads, stream=args.stream, stride=args.stride, max_pings=args.max_pings)
+        wf_like = SimpleNamespace(stream=plan.stream, ping_number=plan.ping_number)
+        with profiling.stage("gain conditioning"):
+            return condition_streamed(plan, lambda: src.read_stream(plan.stream), _condition_spec(args, default_egn=1500, path=path, wf=wf_like),
+                                      freq_hz=_stream_freq(src.heads, plan.stream), bin_m=bin_m)
     kw = {"subsystems": "all"} if fmt == "jsf" and args.all else {}
     with profiling.stage("read and parse pings"):
-        pings = list(read_trimmed(args.file, **kw))
+        pings = list(read_trimmed(path, **kw))
     with profiling.stage("build waterfalls"):
         port, stbd = build_waterfalls(pings, stream=args.stream, stride=args.stride, max_pings=args.max_pings)
     with profiling.stage("gain conditioning"):
-        port, stbd, alt = condition(port, stbd, _condition_spec(args, default_egn=1500, path=args.file, wf=port), freq_hz=_stream_freq(pings, port.stream), ground=True,
-                                    bin_m=(args.pixel / 1.5 if getattr(args, "fast_gain", False) else None))
+        return condition(port, stbd, _condition_spec(args, default_egn=1500, path=path, wf=port), freq_hz=_stream_freq(pings, port.stream), ground=True, bin_m=bin_m)
+
+
+def cmd_mosaic(args) -> int:
+    port, stbd, alt = _load_conditioned(args, args.file, bin_m=(args.pixel / 1.5 if getattr(args, "fast_gain", False) else None))
     print(f"stream {SN.display(port.stream)}: {port.n_pings} pings; altitude median {np.nanmedian(alt):.1f} m")
     with profiling.stage("navigation track"):
         track = _pitch(args, _build_track(args, port), port, stbd, alt)
@@ -652,11 +673,7 @@ def _merge_source(args, path: str):
 
     a = copy.copy(args)
     a.file = path
-    fmt = detect_format(path)
-    kw = {"subsystems": "all"} if fmt == "jsf" and args.all else {}
-    pings = list(read_trimmed(path, **kw))
-    port, stbd = build_waterfalls(pings, stream=args.stream, stride=args.stride, max_pings=args.max_pings)
-    port, stbd, alt = condition(port, stbd, _condition_spec(args, default_egn=1500, path=path, wf=port), freq_hz=_stream_freq(pings, port.stream), ground=True)
+    port, stbd, alt = _load_conditioned(args, path)
     print(f"{os.path.basename(path)}: stream {SN.display(port.stream)}, {port.n_pings} pings; altitude median {np.nanmedian(alt):.1f} m")
     track = _pitch(a, _build_track(a, port), port, stbd, alt)
     mos = build_mosaic(port, stbd, track, pixel_m=args.pixel, max_range_m=args.max_range)
@@ -918,6 +935,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--invert", action="store_true")
     p.add_argument("--float", action="store_true", help="also write a float32 linear-amplitude GeoTIFF")
     p.add_argument("--png", action="store_true", help="also write a PNG preview (a PNG is one whole picture: with --tiled it is the one thing that is not tile by tile)")
+    p.add_argument("--load-all", action="store_true",
+                   help="read every ping into memory first (the old way) instead of in blocks; the result is the same, it only needs much more memory")
     p.add_argument("--tiled", choices=("auto", "yes", "no"), default="auto",
                    help="build the mosaic and write the GeoTIFFs tile by tile, so memory does not grow with the picture (identical pixels). "
                         "auto (default): tile by tile when the line's box is over about 50 million pixels")
@@ -958,6 +977,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     g.add_argument("--linear", action="store_true", help="grey steps proportional to the amplitude (as SonarWiz) instead of to the dB; --range stays in dB")
     g.add_argument("--float", action="store_true", help="also write a float32 linear-amplitude GeoTIFF")
     g.add_argument("--png", action="store_true", help="also write a PNG")
+    p.add_argument("--load-all", action="store_true", help="read every ping into memory first (the old way); the result is the same, it needs much more memory")
     _add_style_args(p, tone=False)
     _add_gain_args(p)
     _add_nav_args(p)

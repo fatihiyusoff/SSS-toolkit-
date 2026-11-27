@@ -43,7 +43,7 @@ def test_cli_profile_prints_and_saves_the_table(jsf_path, tmp_path, monkeypatch,
     text = capsys.readouterr().out
     assert "build mosaic" in text and "gain conditioning" in text and "profile saved" in text
     saved = (tmp_path / "sidescan_profile.txt").read_text(encoding="utf-8")
-    assert "read and parse pings" in saved
+    assert "read headers" in saved
 
 
 def test_cli_profile_detail_adds_the_slowest_functions(jsf_path, tmp_path, monkeypatch, capsys):
