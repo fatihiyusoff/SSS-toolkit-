@@ -676,7 +676,7 @@ zones the GUI passes the map's zone.
 
 ## Tests
 
-`python -m pytest` (491 tests: round-trip of both formats, XTF port reversal, resync/truncation, bottom pick, ground-range geometry, gain, UTM and its inverse, nav filter against known truth, lever arm, latency, outliers, mosaic geometry, GeoTIFF tags, CLI, bottom tracking and its editor, nadir transparency, slant-range waterfall, range lines and annotation, the measure tool, the four-side swipe, the lossless container and the result cache, the navigation file, contacts and their exports, trim, split and join, the export picture options, the contact picture and editor, contact naming, preferences and templates, the Contact Manager, smooth drawing, the faster line loading, the File Manager, the tiled quick-look, contacts on the waterfall, moving a contact target, the ID position, picking a contact from the map, the LF / HF names, streaming ingest and chunked conditioning, GeoTIFFs written tile by tile, the `--profile` table, the compiled-loop engine against the NumPy one).
+`python -m pytest` (493 tests: round-trip of both formats, XTF port reversal, resync/truncation, bottom pick, ground-range geometry, gain, UTM and its inverse, nav filter against known truth, lever arm, latency, outliers, mosaic geometry, GeoTIFF tags, CLI, bottom tracking and its editor, nadir transparency, slant-range waterfall, range lines and annotation, the measure tool, the four-side swipe, the lossless container and the result cache, the navigation file, contacts and their exports, trim, split and join, the export picture options, the contact picture and editor, contact naming, preferences and templates, the Contact Manager, smooth drawing, the faster line loading, the File Manager, the tiled quick-look, contacts on the waterfall, moving a contact target, the ID position, picking a contact from the map, the LF / HF names, streaming ingest and chunked conditioning, GeoTIFFs written tile by tile, the `--profile` table, the compiled-loop engine against the NumPy one, tiles built in parallel).
 `demo/` holds generated sample files and output images.
 
 ## Where the time goes (`--profile`)
@@ -712,6 +712,20 @@ that it compiles on your numba version, how much faster it is, and that the comp
 run both commands above and compare the two `.tif` files (`fc /b with_numba.tif with_numpy.tif` in Windows cmd, or a file hash);
 if the compiled loop fails to compile, the build warns once and carries on with NumPy. The first call of a compiled run pays a compile
 time (cached in `__pycache__` afterwards), so compare the `build mosaic` line of the second run.
+
+## Several tiles at once (`--workers`)
+
+Long lines are built tile by tile (see above) and the tiles are independent, so they can be built by several threads at once:
+
+```
+python -m sidescan --workers auto --engine numba --profile mosaic LINE.jsf --stream HF --pixel 0.1 -o out
+```
+
+`--workers N` sets the number of threads (`auto` = the CPU cores, at most 16; default 1). The tiles and their order are the same for any
+number, which the tests check. With `--engine numba` the threads run in parallel for real (the compiled loop does not hold Python's
+lock); with `numpy` they overlap only where NumPy releases it. Measured here (2 cores, the 4088-ping L300 line): the build stage went
+from about 11 s to about 9 s with two threads and the NumPy engine, GeoTIFF byte-identical. How it scales on 12 cores with numba is not
+measured yet. Only the mosaic build is threaded; gain conditioning and writing are still single-threaded.
 
 ## LF and HF instead of sub20 and sub21
 

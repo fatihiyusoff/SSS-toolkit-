@@ -130,3 +130,23 @@ def test_histogram_reads_tiled_levels(jsf_path):
     h1 = PAL.histogram([(ln.level, ln.db_lo, ln.db_hi)])
     h2 = PAL.histogram([(np.asarray(ln.level), ln.db_lo, ln.db_hi)])
     assert np.array_equal(h1[0], h2[0]) and np.allclose(h1[1], h2[1])
+
+
+def test_threads_give_the_same_tiles_in_the_same_order(prepared):
+    port, stbd, track = prepared
+    kw = dict(pixel_m=0.5, max_range_m=60.0, tile=40)
+    one = mz.build_mosaic_tiled(port, stbd, track, workers=1, **kw)
+    many = mz.build_mosaic_tiled(port, stbd, track, workers=4, **kw)
+    assert len(one.tiles) > 4 and list(one.tiles) == list(many.tiles)
+    for k, a in one.tiles.items():
+        assert np.array_equal(a, many.tiles[k], equal_nan=True)
+
+
+def test_set_workers():
+    try:
+        assert mz.set_workers(3) == 3
+        assert 1 <= mz.set_workers("auto") <= 16
+        with pytest.raises(ValueError):
+            mz.set_workers(0)
+    finally:
+        mz.set_workers(1)

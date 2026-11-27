@@ -18,6 +18,7 @@ and turns do not leave gaps.
 from __future__ import annotations
 
 import math
+import os
 import warnings
 from dataclasses import dataclass
 from typing import Optional, Tuple
@@ -650,6 +651,21 @@ def build_mosaic(
 # tiled mosaic: only the tiles that hold data are kept (a long diagonal line has a huge, mostly empty bounding box)
 # --------------------------------------------------------------------------------------
 TILE = 512
+_workers = 1
+
+
+def set_workers(n) -> int:
+    """How many tiles :func:`build_mosaic_tiled` builds at the same time: a number, or ``"auto"`` for the CPU cores (at most 16)."""
+    global _workers
+    if isinstance(n, str) and n.strip().lower() == "auto":
+        n = min(16, os.cpu_count() or 1)
+    n = int(n)
+    if n < 1:
+        raise ValueError("workers must be 1 or more (or 'auto')")
+    _workers = n
+    return n
+
+
 
 
 class TiledArray:
@@ -829,12 +845,15 @@ def build_mosaic_tiled(
     chunk_pings: int = 32,
     snap: bool = True,
     tile: int = TILE,
+    workers: Optional[int] = None,
 ) -> TiledMosaic:
     """The same picture as :func:`build_mosaic`, built one tile at a time and keeping only the tiles that hold data.
 
     Each tile is worked out from the ping pairs whose footprint reaches it (with a border of ``2 * fill_iterations`` cells for the
     hole filling), so the memory is that of one tile plus the stored data, not that of the bounding box of the line. The cells are
-    the same as the dense mosaic's."""
+    the same as the dense mosaic's.
+
+    ``workers``: threads that build tiles at the same time (default: :func:`set_workers`, 1 unless set). The result does not depend on it."""
     sides = _prepare_sides(port, stbd, track, pixel_m, max_range_m, oversample)
     xs, ys = _ping_ends(track, sides)
     west, north_edge, H, W = _grid(xs, ys, pixel_m, snap)
@@ -848,7 +867,7 @@ def build_mosaic_tiled(
     pad = 2.0 * pixel_m + g_far * np.radians(dh)
     bx0, bx1 = np.minimum(xmin[:-1], xmin[1:]) - pad, np.maximum(xmax[:-1], xmax[1:]) + pad
     by0, by1 = np.minimum(ymin[:-1], ymin[1:]) - pad, np.maximum(ymax[:-1], ymax[1:]) + pad
-    tiles: dict = {}
+    jobs = []  # (tile row, tile column, the ping pairs that reach it, rows, columns)
     for ti in range(-(-H // tile)):
         r0, r1 = ti * tile, min((ti + 1) * tile, H)
         y_top, y_bot = north_edge - (r0 - halo) * pixel_m, north_edge - (r1 + halo) * pixel_m
@@ -859,16 +878,35 @@ def build_mosaic_tiled(
             c0, c1 = tj * tile, min((tj + 1) * tile, W)
             x_l, x_r = west + (c0 - halo) * pixel_m, west + (c1 + halo) * pixel_m
             sel = np.nonzero(row_sel & (bx1 >= x_l) & (bx0 <= x_r))[0]
-            if sel.size == 0:
-                continue
-            hr0, hc0 = r0 - halo, c0 - halo
-            Hw, Ww = (r1 - r0) + 2 * halo, (c1 - c0) + 2 * halo
-            acc, cnt = _accumulate(sides, track, pixel_m, oversample, west + hc0 * pixel_m, north_edge - hr0 * pixel_m, Hw, Ww, sel, chunk_pings, prune=True)
-            with np.errstate(invalid="ignore", divide="ignore"):
-                data = np.where(cnt > 0, acc / np.maximum(cnt, 1), np.nan).astype(np.float32)
-            data = _fill_holes(data, fill_iterations)[halo : halo + (r1 - r0), halo : halo + (c1 - c0)]
-            if np.isfinite(data).any():
-                tiles[(ti, tj)] = np.ascontiguousarray(data)
+            if sel.size:
+                jobs.append((ti, tj, sel, r0, r1, c0, c1))
+
+    def one(job):
+        ti, tj, sel, r0, r1, c0, c1 = job
+        hr0, hc0 = r0 - halo, c0 - halo
+        Hw, Ww = (r1 - r0) + 2 * halo, (c1 - c0) + 2 * halo
+        acc, cnt = _accumulate(sides, track, pixel_m, oversample, west + hc0 * pixel_m, north_edge - hr0 * pixel_m, Hw, Ww, sel, chunk_pings, prune=True)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            data = np.where(cnt > 0, acc / np.maximum(cnt, 1), np.nan).astype(np.float32)
+        data = _fill_holes(data, fill_iterations)[halo : halo + (r1 - r0), halo : halo + (c1 - c0)]
+        return (ti, tj), (np.ascontiguousarray(data) if np.isfinite(data).any() else None)
+
+    nw = max(1, min(int(workers if workers is not None else _workers), len(jobs) or 1))
+    if nw == 1:
+        results = map(one, jobs)
+    else:  # the tiles are independent and read-only share the pings, so threads do (numpy and the compiled loop release the GIL)
+        from concurrent.futures import ThreadPoolExecutor
+
+        ex = ThreadPoolExecutor(max_workers=nw)
+        results = ex.map(one, jobs)
+    tiles: dict = {}
+    try:
+        for key, data in results:  # in tile order, so the stored tiles are in the same order as a single-thread build
+            if data is not None:
+                tiles[key] = data
+    finally:
+        if nw > 1:
+            ex.shutdown(wait=True, cancel_futures=True)
     return TiledMosaic(tiles, (H, W), tile, pixel_m, west, north_edge, track.zone, track.north)
 
 

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 import warnings
 
 import numpy as np
@@ -134,13 +135,15 @@ def _scatter_batch(Ev, Nv, sb, cb, gs, A, B, u32, west, north_edge, pixel_m, H, 
 
 
 _jitted = None
+_lock = threading.Lock()
 
 
 def _compiled():
     global _jitted
-    if _jitted is None:
-        _jitted = _nb.njit(cache=True, nogil=True)(_scatter_batch)
-    return _jitted
+    with _lock:  # several tile threads may arrive at the first call together
+        if _jitted is None:
+            _jitted = _nb.njit(cache=True, nogil=True)(_scatter_batch)
+        return _jitted
 
 
 def scatter_batch(Ev, Nv, sb, cb, gs, A, B, u32, west, north_edge, pixel_m, H, W, acc, cnt) -> bool:
