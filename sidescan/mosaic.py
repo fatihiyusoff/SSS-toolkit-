@@ -654,6 +654,26 @@ TILE = 512
 _workers = 1
 
 
+def _ordered_map(fn, items, workers: int, ahead: int):
+    """``[fn(x) for x in items]`` as a generator in the order of ``items``, with up to ``workers`` threads and at most ``ahead``
+    results worked out beyond the one being read (so the memory stays bounded). One worker: a plain loop."""
+    if workers <= 1:
+        for x in items:
+            yield fn(x)
+        return
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        pending = deque()
+        for x in items:
+            pending.append(ex.submit(fn, x))
+            if len(pending) > ahead:
+                yield pending.popleft().result()
+        while pending:
+            yield pending.popleft().result()
+
+
 def set_workers(n) -> int:
     """How many tiles :func:`build_mosaic_tiled` builds at the same time: a number, or ``"auto"`` for the CPU cores (at most 16)."""
     global _workers
@@ -790,15 +810,21 @@ class TiledMosaic:
                 return 20.0 * np.log10(a) if db else a
 
         rows = sorted({ti for ti, _ in self.tiles})
-        total = sum(int(np.isfinite(logs(a)).sum()) for a in self.tiles.values())
+        nw = max(1, _workers)
+        total = sum(_ordered_map(lambda a: int(np.isfinite(logs(a)).sum()), list(self.tiles.values()), nw, 4 * nw))
         if total == 0:
             return 0.0, 1.0
         stride = total // 3_000_000 if total > 3_000_000 else 1
         picked, seen = [], 0
-        for ti in rows:  # dense row-major order: a strip of tiles is read across, row by row
+
+        def strip(ti):  # one row of tiles: the finite values in dense row-major order
             r0, r1 = ti * self.tile, min((ti + 1) * self.tile, self.H)
             v = logs(self.window(r0, r1, 0, self.W))
-            v = v[np.isfinite(v)]  # row-major, the order of the dense array
+            return v[np.isfinite(v)]
+
+        # the strips are worked out by several threads (a few ahead, to bound the memory) and taken in row order, so the cells
+        # sampled (every stride-th, counted along the whole picture) are the same for any number of threads
+        for v in _ordered_map(strip, rows, min(nw, 4), min(nw, 4) + 1):
             if v.size:
                 first = (-seen) % stride
                 picked.append(v[first::stride])

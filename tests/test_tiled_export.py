@@ -135,3 +135,20 @@ def test_a_mosaic_is_written_tile_by_tile_from_the_command_line(tmp_path, jsf_pa
         assert f.pages[0].is_tiled and f.pages[0].tags[42113].value == "nan"
     assert os.path.getsize(out["yes"] + ".png") > 0
 
+
+
+def test_threads_do_not_change_the_file_or_the_range(tmp_path):
+    mos = _random_tiled(900, 1300, 128, 0.7)
+    style = EX.ExportStyle()
+    try:
+        mz.set_workers(1)
+        p_one = mos.percentiles()
+        mz.set_workers(4)
+        p_four = mos.percentiles()
+    finally:
+        mz.set_workers(1)
+    assert p_one == p_four
+    a, b = str(tmp_path / "one.tif"), str(tmp_path / "four.tif")
+    EX.write_mosaic_tiled(a, mos, style, workers=1)
+    EX.write_mosaic_tiled(b, mos, style, workers=4)
+    assert open(a, "rb").read() == open(b, "rb").read()  # the same bytes

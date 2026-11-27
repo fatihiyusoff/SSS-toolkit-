@@ -22,7 +22,12 @@ from typing import Optional, Tuple
 
 import numpy as np
 
+from . import mosaic as _mz
 from .mosaic import Mosaic, TiledMosaic, crop_window, geo_extratags
+
+
+def mz_workers() -> int:
+    return _mz._workers
 from .palettes import ColorScale, PaletteStore
 
 DEPTHS = ("8", "16", "24", "32", "float")
@@ -186,11 +191,16 @@ def write_mosaic(path: str, mos: Mosaic, style: ExportStyle) -> str:
 OUT_TILE = 512  # tile edge of the GeoTIFFs written tile by tile (a multiple of 16, as TIFF wants)
 
 
-def write_mosaic_tiled(path: str, mos: TiledMosaic, style: ExportStyle, *, tile: int = OUT_TILE) -> str:
+def write_mosaic_tiled(path: str, mos: TiledMosaic, style: ExportStyle, *, tile: int = OUT_TILE, workers: Optional[int] = None) -> str:
     """:func:`write_mosaic` for a :class:`TiledMosaic`, without ever building the whole picture: the colour range is worked out over
     the tiles, then each tile of the file is rendered from its window of cells and compressed straight into the (tiled, BigTIFF
     when it may pass 4 GB) GeoTIFF. The pixels are those of the dense export; only the file layout (tiles instead of strips)
-    differs. The memory is a few tiles whatever the size of the picture."""
+    differs. The memory is a few tiles whatever the size of the picture.
+
+    ``workers``: threads that draw and compress tiles at the same time (default: ``--workers`` / :func:`sidescan.mosaic.set_workers`, 1
+    unless set). The file is the same for any number."""
+    import inspect
+
     import tifffile
 
     style = style.validate()
@@ -218,10 +228,94 @@ def write_mosaic_tiled(path: str, mos: TiledMosaic, style: ExportStyle, *, tile:
         ra0, ra1, ca0, ca1 = r0 + a, r0 + min(a + tile, h), c0 + c, c0 + min(c + tile, w)
         return any((ti, tj) in present for ti in range(ra0 // src, -(-ra1 // src)) for tj in range(ca0 // src, -(-ca1 // src)))
 
+    coords = [(a, c) for a in range(0, h, tile) for c in range(0, w, tile)]
+
+    def one_tile(ac):
+        a, c = ac
+        return (render_window(a, a + tile, c, c + tile) if has_data(a, c) else blank).array
+
+    nw = max(1, int(workers if workers is not None else mz_workers()))
+
     def tiles():
-        for a in range(0, h, tile):
-            for c in range(0, w, tile):
-                yield (render_window(a, a + tile, c, c + tile) if has_data(a, c) else blank).array
+        # drawn by several threads, a few ahead of the tile being written, and handed over in the same order
+        yield from _mz._ordered_map(one_tile, coords, nw, 3 * nw)
+
+    extratags = geo_extratags(mos)
+    if r.nodata is not None:
+        extratags.append((42113, "s", 0, r.nodata, True))  # GDAL_NODATA
+    kw = dict(photometric=r.photometric, compression="zlib", extratags=extratags, metadata=None, **r.extra)
+    if r.colormap is not None:
+        kw["colormap"] = r.colormap
+    tifffile.imwrite(path, r.array, **kw)
+    return path
+
+
+OUT_TILE = 512  # tile edge of the GeoTIFFs written tile by tile (a multiple of 16, as TIFF wants)
+
+
+def write_mosaic_tiled(path: str, mos: TiledMosaic, style: ExportStyle, *, tile: int = OUT_TILE, workers: Optional[int] = None) -> str:
+    """:func:`write_mosaic` for a :class:`TiledMosaic`, without ever building the whole picture: the colour range is worked out over
+    the tiles, then each tile of the file is rendered from its window of cells and compressed straight into the (tiled, BigTIFF
+    when it may pass 4 GB) GeoTIFF. The pixels are those of the dense export; only the file layout (tiles instead of strips)
+    differs. The memory is a few tiles whatever the size of the picture.
+
+    ``workers``: threads that draw and compress tiles at the same time (default: ``--workers`` / :func:`sidescan.mosaic.set_workers`, 1
+    unless set). The file is the same for any number."""
+    import inspect
+
+    import tifffile
+
+    style = style.validate()
+    if style.depth != "float":
+        style = resolve_range(mos, style)  # of the whole mosaic, before any crop, as for the dense export
+    try:
+        r0, r1, c0, c1 = crop_window(mos, *style.crop) if style.crop is not None else (0, mos.H, 0, mos.W)
+    except ValueError as e:
+        raise ExportError(str(e)) from None
+    h, w = r1 - r0, c1 - c0
+    ox, oy = mos.west + c0 * mos.pixel_m, mos.north_edge - r0 * mos.pixel_m
+
+    def render_window(a, b, c, d):  # rows a..b, columns c..d of the output, padded with 'no data' to a whole tile
+        win = np.full((tile, tile), np.nan, np.float32)
+        part = mos.window(r0 + a, r0 + min(b, h), c0 + c, c0 + min(d, w))
+        win[: part.shape[0], : part.shape[1]] = part
+        return render(Mosaic(win, mos.pixel_m, ox + c * mos.pixel_m, oy - a * mos.pixel_m, mos.zone, mos.north), style)
+
+    blank = render(Mosaic(np.full((tile, tile), np.nan, np.float32), mos.pixel_m, ox, oy, mos.zone, mos.north), style)  # one empty tile
+    shape = (h, w) + tuple(blank.array.shape[2:])
+    present = {(ti, tj) for (ti, tj) in mos.tiles}
+    src = mos.tile
+
+    def has_data(a, c):  # does any stored tile touch this output tile?
+        ra0, ra1, ca0, ca1 = r0 + a, r0 + min(a + tile, h), c0 + c, c0 + min(c + tile, w)
+        return any((ti, tj) in present for ti in range(ra0 // src, -(-ra1 // src)) for tj in range(ca0 // src, -(-ca1 // src)))
+
+    coords = [(a, c) for a in range(0, h, tile) for c in range(0, w, tile)]
+
+    def one_tile(ac):
+        a, c = ac
+        return (render_window(a, a + tile, c, c + tile) if has_data(a, c) else blank).array
+
+    nw = max(1, int(workers if workers is not None else mz_workers()))
+
+    def tiles():
+        if nw == 1:
+            for ac in coords:
+                yield one_tile(ac)
+            return
+        # the tiles are drawn by several threads, a few ahead of the one being written, and handed over in the same order
+        from collections import deque
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=nw) as ex:
+            pending = deque()
+            it = iter(coords)
+            for ac in it:
+                pending.append(ex.submit(one_tile, ac))
+                if len(pending) >= 3 * nw:
+                    yield pending.popleft().result()
+            while pending:
+                yield pending.popleft().result()
 
     extratags = geo_extratags(Mosaic(np.empty((1, 1), np.float32), mos.pixel_m, ox, oy, mos.zone, mos.north))
     if blank.nodata is not None:
@@ -230,6 +324,8 @@ def write_mosaic_tiled(path: str, mos: TiledMosaic, style: ExportStyle, *, tile:
     if blank.colormap is not None:
         kw["colormap"] = blank.colormap
     big = h * w * int(np.prod(shape[2:], dtype=np.int64) if len(shape) > 2 else 1) * blank.array.dtype.itemsize > 3_500_000_000
+    if nw > 1 and "maxworkers" in inspect.signature(tifffile.TiffWriter.write).parameters:
+        kw["maxworkers"] = nw  # the zlib of the tiles in several threads too (it lets go of Python's lock)
     with tifffile.TiffWriter(path, bigtiff=big) as tw:
         tw.write(tiles(), shape=shape, dtype=blank.array.dtype, **kw)
     return path
