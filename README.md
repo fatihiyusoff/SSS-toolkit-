@@ -676,7 +676,7 @@ zones the GUI passes the map's zone.
 
 ## Tests
 
-`python -m pytest` (486 tests: round-trip of both formats, XTF port reversal, resync/truncation, bottom pick, ground-range geometry, gain, UTM and its inverse, nav filter against known truth, lever arm, latency, outliers, mosaic geometry, GeoTIFF tags, CLI, bottom tracking and its editor, nadir transparency, slant-range waterfall, range lines and annotation, the measure tool, the four-side swipe, the lossless container and the result cache, the navigation file, contacts and their exports, trim, split and join, the export picture options, the contact picture and editor, contact naming, preferences and templates, the Contact Manager, smooth drawing, the faster line loading, the File Manager, the tiled quick-look, contacts on the waterfall, moving a contact target, the ID position, picking a contact from the map, the LF / HF names, streaming ingest and chunked conditioning, GeoTIFFs written tile by tile, the `--profile` table).
+`python -m pytest` (491 tests: round-trip of both formats, XTF port reversal, resync/truncation, bottom pick, ground-range geometry, gain, UTM and its inverse, nav filter against known truth, lever arm, latency, outliers, mosaic geometry, GeoTIFF tags, CLI, bottom tracking and its editor, nadir transparency, slant-range waterfall, range lines and annotation, the measure tool, the four-side swipe, the lossless container and the result cache, the navigation file, contacts and their exports, trim, split and join, the export picture options, the contact picture and editor, contact naming, preferences and templates, the Contact Manager, smooth drawing, the faster line loading, the File Manager, the tiled quick-look, contacts on the waterfall, moving a contact target, the ID position, picking a contact from the map, the LF / HF names, streaming ingest and chunked conditioning, GeoTIFFs written tile by tile, the `--profile` table, the compiled-loop engine against the NumPy one).
 `demo/` holds generated sample files and output images.
 
 ## Where the time goes (`--profile`)
@@ -693,6 +693,25 @@ It works for the other commands too, but only `mosaic` marks its stages so far; 
 
 The mosaic scatter step now does its coordinate arithmetic in place (no extra float64 arrays): about 10 % faster in that stage on the
 sandbox's L300 line, with a byte-identical GeoTIFF.
+
+## Compiled inner loop (`--engine numba`, optional)
+
+The mosaic's hot step (putting every sample into its grid cell) has a second implementation, `sidescan/kernels.py`, that handles one
+sample at a time instead of building large temporary arrays, and that numba can compile. It is off by default.
+
+```
+pip install numba                      # optional, not in requirements.txt
+python -m sidescan --engine numba --profile mosaic LINE.jsf --stream HF --pixel 0.1 -o with_numba
+python -m sidescan --engine numpy --profile mosaic LINE.jsf --stream HF --pixel 0.1 -o with_numpy
+```
+
+`--engine auto` uses numba when it is installed and numpy otherwise (also `SIDESCAN_ENGINE=numba` in the environment). The loop is
+written to give **the same numbers** as the NumPy code: the tests run it as plain Python and compare the float32 grid bit for bit
+(whole grid and a pruned tile window). What has **not** been tested is numba itself (it was not installed where this was written):
+that it compiles on your numba version, how much faster it is, and that the compiled result equals the NumPy one. So the first time,
+run both commands above and compare the two `.tif` files (`fc /b with_numba.tif with_numpy.tif` in Windows cmd, or a file hash);
+if the compiled loop fails to compile, the build warns once and carries on with NumPy. The first call of a compiled run pays a compile
+time (cached in `__pycache__` afterwards), so compare the `build mosaic` line of the second run.
 
 ## LF and HF instead of sub20 and sub21
 

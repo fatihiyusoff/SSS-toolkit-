@@ -25,7 +25,7 @@ from typing import Optional, Tuple
 import numpy as np
 from scipy.ndimage import uniform_filter
 
-from . import heading, nav, navedit
+from . import heading, kernels, nav, navedit
 from .geo import latlon_to_utm, smooth_positions, utm_epsg, utm_to_latlon, utm_zone  # noqa: F401
 from .processing import Waterfall
 
@@ -576,6 +576,9 @@ def _accumulate(sides, track: FishTrack, pixel_m: float, oversample: float, west
                     continue
             gs = g[j0:j1]
             A, B = d[ii, j0:j1], d[ii + 1, j0:j1]
+            if kernels.engine() != "numpy" and kernels.scatter_batch(
+                    Ev, Nv, sb, cb, gs, A, B, u.astype(np.float32), west, north_edge, pixel_m, H, W, acc, cnt):
+                continue
             V = A[:, None, :] + (B - A)[:, None, :] * u[None, :, None].astype(np.float32)
             # the same arithmetic as before, in place (no extra float64 arrays); the values are identical
             X = np.multiply(gs[None, None, :], sb[..., None])

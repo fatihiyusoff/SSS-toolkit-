@@ -14,7 +14,7 @@ import numpy as np
 
 from .gain import BOTTOM_METHODS, GAIN_METHODS, ConditionSpec, condition
 
-from . import profiling
+from . import kernels, profiling
 from . import streamnames as SN
 from . import (
     build_mosaic,
@@ -816,6 +816,9 @@ def _print_profile(args, prof) -> None:
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="sidescan", description="Read and process JSF / XTF side scan sonar data.")
     ap.add_argument("-v", "--verbose", action="store_true", help="show parser warnings")
+    ap.add_argument("--engine", choices=("numpy", "numba", "auto"), default=None,
+                    help="mosaic inner loop: numpy (default), numba (compiled; needs the numba package) or auto (numba if installed). "
+                         "The result is the same; before the compiled loop is trusted, compare the GeoTIFF with the numpy one")
     ap.add_argument("--profile", action="store_true",
                     help="time the stages of the command (read, gain, mosaic, write) and the peak memory; the table is printed and saved "
                          "to sidescan_profile.txt (put it before the command: sidescan --profile mosaic ...)")
@@ -992,6 +995,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.WARNING if args.verbose else logging.ERROR, format="%(levelname)s %(message)s")
+    if args.engine:
+        try:
+            kernels.set_engine(args.engine)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
     prof = None
     if args.profile or args.profile_detail:
         profiling.enable()
