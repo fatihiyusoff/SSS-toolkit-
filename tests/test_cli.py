@@ -63,3 +63,19 @@ def test_mosaic_window_method_and_nav_outputs(jsf_path, tmp_path, capsys):
                  "--nav-method", "window", "--nav-window", "20", "--nav-csv"]) == 0
     assert "window smoothing 20" in capsys.readouterr().out
     assert (tmp_path / "m.tif").exists() and (tmp_path / "m.nav.csv").exists()
+
+
+def test_mosaic_fast_gain_gives_a_similar_picture(jsf_path, tmp_path):
+    import numpy as np
+    import tifffile
+
+    outs = []
+    for flag in ([], ["--fast-gain"]):
+        o = str(tmp_path / ("fast" if flag else "ref"))
+        assert main(["mosaic", str(jsf_path), "--stream", "LF", "--pixel", "0.25", "-o", o, *flag]) == 0
+        outs.append(tifffile.imread(o + ".tif").astype(np.int16))
+    a, b = outs
+    assert a.shape == b.shape
+    both = (a > 0) & (b > 0)
+    assert both.mean() > 0.9 * (a > 0).mean()  # nearly the same cells are covered
+    assert np.abs(a - b)[both].mean() < 6  # grey levels, on a 0-255 scale

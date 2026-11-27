@@ -622,7 +622,8 @@ def cmd_mosaic(args) -> int:
     with profiling.stage("build waterfalls"):
         port, stbd = build_waterfalls(pings, stream=args.stream, stride=args.stride, max_pings=args.max_pings)
     with profiling.stage("gain conditioning"):
-        port, stbd, alt = condition(port, stbd, _condition_spec(args, default_egn=1500, path=args.file, wf=port), freq_hz=_stream_freq(pings, port.stream), ground=True)
+        port, stbd, alt = condition(port, stbd, _condition_spec(args, default_egn=1500, path=args.file, wf=port), freq_hz=_stream_freq(pings, port.stream), ground=True,
+                                    bin_m=(args.pixel / 1.5 if getattr(args, "fast_gain", False) else None))
     print(f"stream {SN.display(port.stream)}: {port.n_pings} pings; altitude median {np.nanmedian(alt):.1f} m")
     with profiling.stage("navigation track"):
         track = _pitch(args, _build_track(args, port), port, stbd, alt)
@@ -904,6 +905,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("-o", "--output", help="output prefix (default: <file>.mosaic)")
     p.add_argument("--stream", help="LF / HF (JSF sub20 / sub21), or a stream name such as f125 / f410 (XTF); default: most pings")
     p.add_argument("--pixel", type=float, default=0.1, help="pixel size in metres (default 0.1)")
+    p.add_argument("--fast-gain", action="store_true",
+                   help="average the range bins to the mosaic cell BEFORE the stripe and gain steps (as the quick-look map does): they then work on "
+                        "fewer bins, which is several times faster. The picture is almost, not exactly, the same as without it")
     p.add_argument("--max-range", type=float, help="limit ground range per side (m)")
     p.add_argument("--ping-eq", type=int, default=31, metavar="PINGS", help="ping gain equalisation window (0 = off; default 31)")
     p.add_argument("--destripe", type=int, default=61, metavar="PINGS", help="remove range-dependent ping-to-ping stripes: running-median window in pings (0 = off; default 61)")
