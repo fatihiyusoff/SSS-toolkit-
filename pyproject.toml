@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sidescan"
+version = "0.1.0"
+description = "Read and process side scan sonar data from EdgeTech JSF and Triton/Exail XTF files"
+requires-python = ">=3.9"
+dependencies = ["numpy", "scipy", "pillow", "matplotlib", "tifffile"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+sidescan = "sidescan.cli:main"
+
+[tool.setuptools]
+packages = ["sidescan"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
