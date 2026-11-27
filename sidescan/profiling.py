@@ -30,7 +30,16 @@ def peak_mb() -> Optional[float]:
         return v / (1024.0 if platform.system() != "Darwin" else 1024.0 * 1024.0)
     except Exception:
         pass
-    try:  # Windows
+    try:  # psutil, when it is installed (no peak on every platform, so use the OS peak below first on Windows)
+        import psutil
+
+        mi = psutil.Process().memory_info()
+        pk = getattr(mi, "peak_wset", None)  # Windows
+        if pk:
+            return pk / 1048576.0
+    except Exception:
+        pass
+    try:  # Windows without psutil
         import ctypes
         from ctypes import wintypes
 
@@ -41,10 +50,14 @@ def peak_mb() -> Optional[float]:
                         ("QuotaNonPagedPoolUsage", ctypes.c_size_t), ("PagefileUsage", ctypes.c_size_t),
                         ("PeakPagefileUsage", ctypes.c_size_t)]
 
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE  # a 64-bit handle: without this ctypes passes it as a 32-bit int
+        fn = k32.K32GetProcessMemoryInfo
+        fn.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PMC), wintypes.DWORD]
+        fn.restype = wintypes.BOOL
         pmc = _PMC()
         pmc.cb = ctypes.sizeof(_PMC)
-        h = ctypes.windll.kernel32.GetCurrentProcess()
-        if ctypes.windll.psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
+        if fn(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
             return pmc.PeakWorkingSetSize / 1048576.0
     except Exception:
         pass
