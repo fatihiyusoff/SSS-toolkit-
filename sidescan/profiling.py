@@ -18,7 +18,7 @@ from typing import List, Optional, Tuple
 
 _on = False
 _t0 = 0.0
-_rows: List[Tuple[str, float, Optional[float]]] = []
+_rows: List[Tuple[str, float, Optional[float], float]] = []  # name, seconds, peak MB, start time (for the order)
 
 
 def peak_mb() -> Optional[float]:
@@ -85,16 +85,16 @@ def stage(name: str):
     try:
         yield
     finally:
-        _rows.append((name, time.perf_counter() - t, peak_mb()))
+        _rows.append((name, time.perf_counter() - t, peak_mb(), t))
 
 
 def report(cmd: str = "") -> str:
     total = max(time.perf_counter() - _t0, 1e-9)
     merged: dict = {}
-    for name, sec, pk in _rows:
-        s, p = merged.get(name, (0.0, None))
-        merged[name] = (s + sec, pk if pk is not None else p)
-    timed = sum(s for s, _ in merged.values())
+    for name, sec, pk, t0 in sorted(_rows, key=lambda r: r[3]):  # in the order the stages started
+        s_, p_, f_ = merged.get(name, (0.0, None, t0))
+        merged[name] = (s_ + sec, pk if pk is not None else p_, f_)
+    timed = sum(v[0] for k, v in merged.items() if not k.startswith(" "))  # indented stages are parts of the one above them
     try:
         import numpy
 
@@ -105,7 +105,7 @@ def report(cmd: str = "") -> str:
              f"machine: {platform.system()} {platform.release()}, {platform.machine()}, {os.cpu_count()} logical cores, "
              f"Python {platform.python_version()}, NumPy {npv}",
              "", f"{'stage':<28}{'seconds':>9}{'share':>8}{'peak MB':>10}", "-" * 55]
-    for name, (s, pk) in merged.items():
+    for name, (s, pk, _t) in merged.items():
         lines.append(f"{name:<28}{s:>9.1f}{100 * s / total:>7.0f}%{(f'{pk:.0f}' if pk is not None else '-'):>10}")
     other = total - timed
     if other > 0.05 * total:

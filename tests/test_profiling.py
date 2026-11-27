@@ -60,3 +60,17 @@ def test_no_profile_file_without_the_switch(jsf_path, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     cli.main(["mosaic", str(jsf_path), "--stream", "LF", "--pixel", "0.5", "-o", str(tmp_path / "m")])
     assert not os.path.exists(tmp_path / "sidescan_profile.txt")
+
+
+def test_indented_stages_follow_their_parent_and_are_not_counted_twice():
+    import time
+
+    profiling.enable()
+    with profiling.stage("parent"):
+        with profiling.stage("  child"):
+            time.sleep(0.05)
+    text = profiling.report()
+    profiling._on = False
+    lines = [ln for ln in text.splitlines() if ln.startswith(("parent", "  child", "(not marked)"))]
+    assert [ln.split()[0] for ln in lines][:2] == ["parent", "child"]
+    assert not any(ln.startswith("(not marked)") for ln in lines)  # the child's time is inside the parent's

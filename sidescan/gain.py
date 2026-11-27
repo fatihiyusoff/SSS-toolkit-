@@ -27,6 +27,7 @@ import numpy as np
 from scipy.ndimage import uniform_filter1d
 
 from . import processing as P
+from . import profiling
 
 warnings.filterwarnings("ignore", message="All-NaN slice encountered", category=RuntimeWarning)  # angle_flatten, angle bins without data
 
@@ -471,27 +472,33 @@ def condition(port: P.Waterfall, stbd: P.Waterfall, spec: ConditionSpec, *, freq
     Returns ``(port, stbd, altitude)``; altitude is None if ``ground`` is False."""
     spec.validate()
     if gain and spec.gain_method in ("tvg", "tvg+egn"):
-        port, stbd = both_sides(lambda w: tvg_for(w, spec, freq_hz), port, stbd)
+        with profiling.stage("  gain: TVG"):
+            port, stbd = both_sides(lambda w: tvg_for(w, spec, freq_hz), port, stbd)
     alt = alt_p = alt_s = None
     if ground:
-        alt_p, alt_s = bottom_altitudes(port, stbd, spec)
+        with profiling.stage("  gain: bottom pick"):
+            alt_p, alt_s = bottom_altitudes(port, stbd, spec)
         # both sides share one ground-range grid even when their bottom tracks differ
         h_ref = float(min(np.nanmedian(alt_p), np.nanmedian(alt_s))) if np.isfinite(alt_p).any() and np.isfinite(alt_s).any() else None
-        port, stbd = both_sides(lambda w, a: P.slant_to_ground(w, a, h_ref=h_ref), port, stbd, args=(alt_p, alt_s))
+        with profiling.stage("  gain: slant to ground"):
+            port, stbd = both_sides(lambda w, a: P.slant_to_ground(w, a, h_ref=h_ref), port, stbd, args=(alt_p, alt_s))
         alt = alt_p if alt_p is alt_s else 0.5 * (alt_p + alt_s)
         if bin_m and bin_m > 0 and port.range_step > 0:
             fb = int(max(1, round(float(bin_m) / port.range_step)))
             if fb > 1:
-                port, stbd = P.decimate_range(port, fb), P.decimate_range(stbd, fb)
+                with profiling.stage("  gain: average range bins"):
+                    port, stbd = P.decimate_range(port, fb), P.decimate_range(stbd, fb)
     return _condition_back(port, stbd, spec, alt_p, alt_s, alt, ground=ground, gain=gain)
 
 
 def _condition_back(port: P.Waterfall, stbd: P.Waterfall, spec: ConditionSpec, alt_p, alt_s, alt, *, ground: bool, gain: bool):
     """The steps after the ground-range conversion: ping equalisation, stripe removal, EGN / AGC, angle correction, nadir."""
     if spec.ping_eq:
-        port, stbd = both_sides(lambda w: P.equalize_ping_gain(w, spec.ping_eq), port, stbd)
+        with profiling.stage("  gain: ping equalise"):
+            port, stbd = both_sides(lambda w: P.equalize_ping_gain(w, spec.ping_eq), port, stbd)
     if spec.destripe:
-        port, stbd = both_sides(lambda w: P.destripe(w, spec.destripe), port, stbd)
+        with profiling.stage("  gain: destripe"):
+            port, stbd = both_sides(lambda w: P.destripe(w, spec.destripe), port, stbd)
     gain_alt = (alt_p, alt_s) if ground else None
     if gain and not ground and spec.gain_method in ("egn", "tvg+egn", "egn+agc", "agc"):
         # slant range: the gain is worked out from the seabed only. The water column (and the ring-down) is dark and its
@@ -508,16 +515,19 @@ def _condition_back(port: P.Waterfall, stbd: P.Waterfall, spec: ConditionSpec, a
         if spec.gain_method in ("egn", "tvg+egn", "egn+agc"):
             kw = dict(window_pings=spec.egn_window, range_smooth_m=spec.egn_range_smooth_m, robust=spec.egn_robust,
                       max_gain_db=spec.gain_max_db, local_limit_db=spec.egn_limit_db)
-            port, stbd = both_sides(lambda w: egn(w, **kw), port, stbd)
+            with profiling.stage("  gain: EGN"):
+                port, stbd = both_sides(lambda w: egn(w, **kw), port, stbd)
             if spec.gain_method == "egn+agc" and spec.agc_strength > 0:
                 port, stbd = both_sides(lambda w: agc(w, spec.agc_window_m, max_gain_db=spec.gain_max_db, strength=spec.agc_strength), port, stbd)
         elif spec.gain_method == "agc":
             port, stbd = both_sides(lambda w: agc(w, spec.agc_window_m, max_gain_db=spec.gain_max_db), port, stbd)
         if spec.angle_flat > 0 and spec.gain_method in ("egn", "tvg+egn", "egn+agc") and gain_alt is not None:
             # after the EGN: the shape of the backscatter against incidence angle, local along the track, is taken out
-            port, stbd = both_sides(lambda w, a: angle_flatten(w, a, spec.angle_window, spec.angle_flat), port, stbd, args=gain_alt)
+            with profiling.stage("  gain: angle flatten"):
+                port, stbd = both_sides(lambda w, a: angle_flatten(w, a, spec.angle_window, spec.angle_flat), port, stbd, args=gain_alt)
     if ground:
-        port, stbd = apply_nadir(port, stbd, alt_p, alt_s, spec)
+        with profiling.stage("  gain: nadir"):
+            port, stbd = apply_nadir(port, stbd, alt_p, alt_s, spec)
     return port, stbd, alt
 
 
