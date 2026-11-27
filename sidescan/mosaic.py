@@ -577,11 +577,24 @@ def _accumulate(sides, track: FishTrack, pixel_m: float, oversample: float, west
             gs = g[j0:j1]
             A, B = d[ii, j0:j1], d[ii + 1, j0:j1]
             V = A[:, None, :] + (B - A)[:, None, :] * u[None, :, None].astype(np.float32)
-            X = Ev[..., None] + gs[None, None, :] * sb[..., None]
-            Y = Nv[..., None] + gs[None, None, :] * cb[..., None]
-            col = np.floor((X - west) / pixel_m).astype(np.int64)
-            row = np.floor((north_edge - Y) / pixel_m).astype(np.int64)
-            ok = np.isfinite(V) & (col >= 0) & (col < W) & (row >= 0) & (row < H)
+            # the same arithmetic as before, in place (no extra float64 arrays); the values are identical
+            X = np.multiply(gs[None, None, :], sb[..., None])
+            X += Ev[..., None]
+            X -= west
+            X /= pixel_m
+            np.floor(X, out=X)
+            col = X.astype(np.int64)
+            Y = np.multiply(gs[None, None, :], cb[..., None])
+            Y += Nv[..., None]
+            np.subtract(north_edge, Y, out=Y)
+            Y /= pixel_m
+            np.floor(Y, out=Y)
+            row = Y.astype(np.int64)
+            ok = np.isfinite(V)
+            ok &= col >= 0
+            ok &= col < W
+            ok &= row >= 0
+            ok &= row < H
             if not ok.any():
                 continue
             col, row, val = col[ok], row[ok], V[ok]

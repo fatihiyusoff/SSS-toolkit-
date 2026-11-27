@@ -676,8 +676,23 @@ zones the GUI passes the map's zone.
 
 ## Tests
 
-`python -m pytest` (480 tests: round-trip of both formats, XTF port reversal, resync/truncation, bottom pick, ground-range geometry, gain, UTM and its inverse, nav filter against known truth, lever arm, latency, outliers, mosaic geometry, GeoTIFF tags, CLI, bottom tracking and its editor, nadir transparency, slant-range waterfall, range lines and annotation, the measure tool, the four-side swipe, the lossless container and the result cache, the navigation file, contacts and their exports, trim, split and join, the export picture options, the contact picture and editor, contact naming, preferences and templates, the Contact Manager, smooth drawing, the faster line loading, the File Manager, the tiled quick-look, contacts on the waterfall, moving a contact target, the ID position, picking a contact from the map, the LF / HF names, streaming ingest and chunked conditioning, GeoTIFFs written tile by tile).
+`python -m pytest` (486 tests: round-trip of both formats, XTF port reversal, resync/truncation, bottom pick, ground-range geometry, gain, UTM and its inverse, nav filter against known truth, lever arm, latency, outliers, mosaic geometry, GeoTIFF tags, CLI, bottom tracking and its editor, nadir transparency, slant-range waterfall, range lines and annotation, the measure tool, the four-side swipe, the lossless container and the result cache, the navigation file, contacts and their exports, trim, split and join, the export picture options, the contact picture and editor, contact naming, preferences and templates, the Contact Manager, smooth drawing, the faster line loading, the File Manager, the tiled quick-look, contacts on the waterfall, moving a contact target, the ID position, picking a contact from the map, the LF / HF names, streaming ingest and chunked conditioning, GeoTIFFs written tile by tile, the `--profile` table).
 `demo/` holds generated sample files and output images.
+
+## Where the time goes (`--profile`)
+
+```
+python -m sidescan --profile mosaic LINE.jsf --stream HF --pixel 0.1
+```
+
+The switch goes before the command. After the run it prints, and saves to `sidescan_profile.txt` in the current folder, a table of the
+stages (read and parse, waterfalls, gain conditioning, navigation track, build mosaic, write), their seconds, their share of the run
+and the process's peak memory, with the machine facts (cores, Python, NumPy) needed to read it. `--profile-detail` adds the 30 slowest
+functions (Python's cProfile; the run is somewhat slower). Send the text file to compare machines or to see what to speed up next.
+It works for the other commands too, but only `mosaic` marks its stages so far; the others show the total and the functions.
+
+The mosaic scatter step now does its coordinate arithmetic in place (no extra float64 arrays): about 10 % faster in that stage on the
+sandbox's L300 line, with a byte-identical GeoTIFF.
 
 ## LF and HF instead of sub20 and sub21
 

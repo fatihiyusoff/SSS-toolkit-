@@ -14,6 +14,7 @@ import numpy as np
 
 from .gain import BOTTOM_METHODS, GAIN_METHODS, ConditionSpec, condition
 
+from . import profiling
 from . import streamnames as SN
 from . import (
     build_mosaic,
@@ -615,18 +616,25 @@ def _use_tiled(args, port, track) -> bool:
 def cmd_mosaic(args) -> int:
     fmt = detect_format(args.file)
     kw = {"subsystems": "all"} if fmt == "jsf" and args.all else {}
-    pings = list(read_trimmed(args.file, **kw))
-    port, stbd = build_waterfalls(pings, stream=args.stream, stride=args.stride, max_pings=args.max_pings)
-    port, stbd, alt = condition(port, stbd, _condition_spec(args, default_egn=1500, path=args.file, wf=port), freq_hz=_stream_freq(pings, port.stream), ground=True)
+    with profiling.stage("read and parse pings"):
+        pings = list(read_trimmed(args.file, **kw))
+    with profiling.stage("build waterfalls"):
+        port, stbd = build_waterfalls(pings, stream=args.stream, stride=args.stride, max_pings=args.max_pings)
+    with profiling.stage("gain conditioning"):
+        port, stbd, alt = condition(port, stbd, _condition_spec(args, default_egn=1500, path=args.file, wf=port), freq_hz=_stream_freq(pings, port.stream), ground=True)
     print(f"stream {SN.display(port.stream)}: {port.n_pings} pings; altitude median {np.nanmedian(alt):.1f} m")
-    track = _pitch(args, _build_track(args, port), port, stbd, alt)
+    with profiling.stage("navigation track"):
+        track = _pitch(args, _build_track(args, port), port, stbd, alt)
     tiled = _use_tiled(args, port, track)
-    mos = (build_mosaic_tiled if tiled else build_mosaic)(port, stbd, track, pixel_m=args.pixel, max_range_m=args.max_range)
+    with profiling.stage("build mosaic"):
+        mos = (build_mosaic_tiled if tiled else build_mosaic)(port, stbd, track, pixel_m=args.pixel, max_range_m=args.max_range)
     h, w = mos.shape
     prefix = args.output or os.path.splitext(args.file)[0] + (f".{port.stream}" if args.stream else "") + ".mosaic"
     os.makedirs(os.path.dirname(os.path.abspath(prefix)), exist_ok=True)
-    outs = _write_mosaic_files(args, mos, prefix)
-    outs += _write_nav_outputs(args, port, track, prefix)
+    with profiling.stage("write mosaic files"):
+        outs = _write_mosaic_files(args, mos, prefix)
+    with profiling.stage("write navigation files"):
+        outs += _write_nav_outputs(args, port, track, prefix)
     cover = (mos.valid_cells() / max(h * w, 1) if tiled else np.isfinite(mos.data).mean()) * 100
     print(f"mosaic {w} x {h} px at {args.pixel:g} m ({w * args.pixel:.0f} x {h * args.pixel:.0f} m), {cover:.0f} % covered"
           + (", built and written tile by tile" if tiled else ""))
@@ -786,9 +794,33 @@ def cmd_nav(args) -> int:
     return 0
 
 
+def _print_profile(args, prof) -> None:
+    """The ``--profile`` table (and, with ``--profile-detail``, the slowest functions), printed and saved to sidescan_profile.txt."""
+    text = profiling.report(" ".join(sys.argv[1:]) if sys.argv[1:] else args.cmd)
+    if prof is not None:
+        import io
+        import pstats
+
+        buf = io.StringIO()
+        pstats.Stats(prof, stream=buf).sort_stats("cumulative").print_stats(30)
+        text += "\n\nslowest functions (cumulative):\n" + buf.getvalue()
+    print("\n" + text)
+    try:
+        with open("sidescan_profile.txt", "w", encoding="utf-8") as f:
+            f.write(text + "\n")
+        print("profile saved to sidescan_profile.txt")
+    except OSError as e:  # pragma: no cover
+        print(f"could not save sidescan_profile.txt: {e}")
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="sidescan", description="Read and process JSF / XTF side scan sonar data.")
     ap.add_argument("-v", "--verbose", action="store_true", help="show parser warnings")
+    ap.add_argument("--profile", action="store_true",
+                    help="time the stages of the command (read, gain, mosaic, write) and the peak memory; the table is printed and saved "
+                         "to sidescan_profile.txt (put it before the command: sidescan --profile mosaic ...)")
+    ap.add_argument("--profile-detail", action="store_true",
+                    help="like --profile, plus the 30 slowest functions (Python's cProfile; makes the run somewhat slower)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("convert", help="store a JSF/XTF file as a lossless compressed project container (.ssd), original untouched")
@@ -960,8 +992,23 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.WARNING if args.verbose else logging.ERROR, format="%(levelname)s %(message)s")
+    prof = None
+    if args.profile or args.profile_detail:
+        profiling.enable()
+        if args.profile_detail:
+            import cProfile
+
+            prof = cProfile.Profile()
     try:
-        return args.func(args)
+        if prof is not None:
+            prof.enable()
+        try:
+            return args.func(args)
+        finally:
+            if prof is not None:
+                prof.disable()
+            if profiling.enabled():
+                _print_profile(args, prof)
     except (ValueError, FileNotFoundError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
