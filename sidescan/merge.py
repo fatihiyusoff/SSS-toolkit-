@@ -160,6 +160,11 @@ def match_gains(srcs: Sequence[Source], st: MergeSettings, min_px: int = 2000, s
             if d.size > 400_000:
                 d = d[:: d.size // 400_000]
             pairs.append((i, j, float(np.median(d)), m))
+    return solve_offsets(pairs, n, st)
+
+
+def solve_offsets(pairs, n: int, st: MergeSettings) -> Tuple[np.ndarray, List[Tuple[int, int, float, int]]]:
+    """The dB offset of every line from the overlap medians ``pairs`` = ``(i, j, median(i - j), n_pixels)`` (least squares)."""
     off = np.zeros(n)
     if not pairs:
         return off, pairs

@@ -522,6 +522,22 @@ python -m sidescan merge L150.jsf L300.jsf R300.jsf -o out/b4 --stream sub21 --p
 The merge only blends what the navigation gives it: if the same feature is at two positions on two lines, the merged picture
 shows it at both (feathered) or at the nearer line's position (sharp). Fix that with the nav editor first, then merge.
 
+**Big blocks (`--tiled`)**: the old merge keeps every line, its weights and the result as whole pictures in memory and refuses a
+block over 300 million pixels (about 75 km² at 0.5 m, less for diagonal lines, because the box around a diagonal line is mostly empty).
+`--tiled yes` builds each line tile by tile (only tiles that hold data), works out the weights, the gain matching and the blending one
+tile at a time, and writes the GeoTIFFs tile by tile, so memory stays flat and there is no size limit. The default, `--tiled auto`,
+does this for several lines at 0.5 m or finer; `--tiled no` is the old dense merge. The result is the same picture: on the two B4 test
+lines (L150 + L300, 0.5 m) the gains, coverage and the 8-bit GeoTIFF are identical to the dense merge (the float file differs only at
+float32 rounding, at most 5e-7 relative). `--fast-gain`, `--workers` and `--engine` work as in `mosaic`; `--profile` shows the time
+of each line (load, navigation, mosaic) and of the merge itself (weights, gain matching, blending).
+
+```
+python -m sidescan --workers auto --engine numba --profile merge L1.jsf L2.jsf L3.jsf -o out/block --stream HF --pixel 0.5 --fast-gain
+```
+
+Measured here (2 cores, synthetic lines, not your data): 9 lines of 10 km x 250 m at 0.5 m merged in 34 s with 841 MB peak. Reading
+and conditioning each line is the long part (see the profile), and it is done one line after the other.
+
 ## Manual nav editor (feature matching between lines), in the main map
 
 Select a processed line, then press **Edit nav of selected line** (or right-click > Edit navigation). An edit bar appears and the nav line

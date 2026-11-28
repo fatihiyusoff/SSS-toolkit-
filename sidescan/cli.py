@@ -665,19 +665,30 @@ def cmd_mosaic(args) -> int:
     return 0
 
 
-def _merge_source(args, path: str):
-    """Read one file, build its mosaic on the common pixel grid and return it as a merge Source (and the UTM zone)."""
+def _merge_source(args, path: str, tiled: bool = False):
+    """Read one file, build its mosaic on the common pixel grid and return it as a merge source (and the UTM zone).
+
+    ``tiled``: build the line tile by tile and return a :class:`~sidescan.tiledmerge.TiledSource` (memory does not grow with the line);
+    otherwise a dense :class:`~sidescan.merge.Source`."""
     import copy
 
     from . import merge as _merge
+    from . import tiledmerge as _tm
 
     a = copy.copy(args)
     a.file = path
-    port, stbd, alt = _load_conditioned(args, path)
-    print(f"{os.path.basename(path)}: stream {SN.display(port.stream)}, {port.n_pings} pings; altitude median {np.nanmedian(alt):.1f} m")
-    track = _pitch(a, _build_track(a, port), port, stbd, alt)
-    mos = build_mosaic(port, stbd, track, pixel_m=args.pixel, max_range_m=args.max_range)
-    return _merge.source_from_mosaic(os.path.basename(path), mos, track), track.zone
+    name = os.path.basename(path)
+    with profiling.stage(f"{name}: load and condition"):
+        port, stbd, alt = _load_conditioned(args, path, bin_m=(args.pixel / 1.5 if getattr(args, "fast_gain", False) else None))
+    print(f"{name}: stream {SN.display(port.stream)}, {port.n_pings} pings; altitude median {np.nanmedian(alt):.1f} m")
+    with profiling.stage(f"{name}: navigation track"):
+        track = _pitch(a, _build_track(a, port), port, stbd, alt)
+    with profiling.stage(f"{name}: build mosaic"):
+        if tiled:
+            mos = build_mosaic_tiled(port, stbd, track, pixel_m=args.pixel, max_range_m=args.max_range)
+            return _tm.source_from_tiled(name, mos, track), track.zone
+        mos = build_mosaic(port, stbd, track, pixel_m=args.pixel, max_range_m=args.max_range)
+    return _merge.source_from_mosaic(name, mos, track), track.zone
 
 
 def cmd_merge(args) -> int:
@@ -693,18 +704,29 @@ def cmd_merge(args) -> int:
         ms.validate()
     except ValueError as e:
         raise SystemExit(f"error: {e}") from None
+    mode = getattr(args, "tiled", "auto")
+    # dense merge: every line is a whole picture in memory and it refuses a block of over 300 million pixels; tile by tile has no such
+    # limit and uses little memory. auto: tile by tile for more than one line at 0.5 m or finer, or whenever the block is large
+    tiled = mode == "yes" or (mode == "auto" and (len(args.files) > 1 and args.pixel <= 0.5 or len(args.files) > 3))
     srcs = []
     for f in args.files:
-        src, zone = _merge_source(args, f)
+        src, zone = _merge_source(args, f, tiled=tiled)
         if args.zone is None:
             args.zone = zone  # every later line is projected into the zone of the first
         srcs.append(src)
-    mos, rep = _merge.merge_sources(srcs, ms, say=print)
+    from . import tiledmerge as _tm
+
+    with profiling.stage("merge"):
+        if tiled:
+            mos, rep = _tm.merge_tiled(srcs, ms, say=print)
+        else:
+            mos, rep = _merge.merge_sources(srcs, ms, say=print)
     for line in _merge.describe(rep):
         print(line)
     prefix = args.output or os.path.join(os.path.dirname(os.path.abspath(args.files[0])), "merged.mosaic")
     os.makedirs(os.path.dirname(os.path.abspath(prefix)), exist_ok=True)
-    outs = _write_mosaic_files(args, mos, prefix)
+    with profiling.stage("write mosaic files"):
+        outs = _write_mosaic_files(args, mos, prefix)
     print("wrote " + ", ".join(outs))
     return 0
 
@@ -978,6 +1000,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     g.add_argument("--float", action="store_true", help="also write a float32 linear-amplitude GeoTIFF")
     g.add_argument("--png", action="store_true", help="also write a PNG")
     p.add_argument("--load-all", action="store_true", help="read every ping into memory first (the old way); the result is the same, it needs much more memory")
+    p.add_argument("--fast-gain", action="store_true", help="work out the gain on the pixel grid instead of the full ping resolution (faster; as in mosaic)")
+    p.add_argument("--tiled", choices=("auto", "yes", "no"), default="auto",
+                   help="build every line and merge tile by tile, so memory does not grow with the block and there is no size limit. "
+                        "auto (default): tile by tile for several lines at 0.5 m or finer; 'no' is the old dense merge")
     _add_style_args(p, tone=False)
     _add_gain_args(p)
     _add_nav_args(p)

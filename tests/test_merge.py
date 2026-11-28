@@ -201,3 +201,24 @@ def test_merge_dialog_builds_and_runs_the_merge_command_through_the_export_path(
         assert ran[0][0][ran[0][0].index("-o") + 1] == str(tmp_path / "sidescan_output" / "merged.mosaic")   # the dialog's default folder and name
         argv = ran[0][0]
         assert argv[argv.index("--depth") + 1] == "24" and "--background" in argv and "--palette" in argv and "--range" in argv   # the map's colours
+
+
+def test_cli_merge_tiled_equals_dense(tmp_path, jsf_path):
+    """``--tiled yes`` (every line built and merged tile by tile) gives the same picture as ``--tiled no``."""
+    import shutil
+
+    a, b = str(tmp_path / "A.jsf"), str(tmp_path / "B.jsf")
+    shutil.copy(jsf_path, a)
+    shutil.copy(jsf_path, b)
+    common = ["--pixel", "0.5", "--stream", "sub21", "--nav-edit", "none", "--float"]
+    assert cli.main(["merge", a, b, "-o", str(tmp_path / "d"), "--tiled", "no", *common]) == 0
+    assert cli.main(["--workers", "2", "merge", a, b, "-o", str(tmp_path / "t"), "--tiled", "yes", *common]) == 0
+    d, t = tifffile.imread(str(tmp_path / "d.tif")), tifffile.imread(str(tmp_path / "t.tif"))
+    assert d.shape == t.shape and np.array_equal(d, t)
+    df, tf = tifffile.imread(str(tmp_path / "d.float.tif")), tifffile.imread(str(tmp_path / "t.float.tif"))
+    assert np.array_equal(np.isfinite(df), np.isfinite(tf))
+    ok = np.isfinite(df)
+    assert np.allclose(df[ok], tf[ok], rtol=1e-5)
+    # auto picks tile by tile for several lines at 0.5 m: same file again
+    assert cli.main(["merge", a, b, "-o", str(tmp_path / "x"), *common]) == 0
+    assert np.array_equal(tifffile.imread(str(tmp_path / "x.tif")), t)
