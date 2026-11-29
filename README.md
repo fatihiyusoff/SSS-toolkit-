@@ -854,3 +854,17 @@ The SonarWiz grey scale is in amplitude (its Min / Max are amplitude numbers and
 amplitude ratio, e.g. -9 to +6 dB is a 0.35 to 2 x range around the median amplitude). Off (the default) keeps equal steps in dB. It applies to the map and to
 exports that use "Same as the map view" (command line: `--linear`, with `--range` still in dB); the waterfalls keep their dB mapping. Amplitude steps give shadows
 and bright returns a harder, more contrasty look; the sand stays mid grey.
+
+## Library modules for the survey suite (not yet in the command line or the window)
+
+These are building blocks for the later suite. They have tests, but no command or button uses them yet.
+
+* `sidescan/geodesy.py` (notes in `docs/geodesy.md`): ellipsoids, transverse Mercator and UTM (with the Norway/Svalbard zones), ECEF, Helmert
+  datum shifts in both sign conventions, geodesics on the ellipsoid, a `Route` with KP and `position_at_kp`, and a `CustomCRS` saved as JSON.
+  Checked against published worked examples (EPSG, Geoscience Australia, Karney's test set); no JUPEM / GDM2000 parameters are stored: official
+  values have to be entered by the user. Not done: Hotine oblique Mercator (RSO / BRSO grids).
+* `sidescan/vectorio.py` (notes in `docs/vector_formats.md`): contacts, lines and polygons as GeoJSON, CSV, GPX, KML/KMZ, Shapefile, DXF R12 and
+  GeoPackage, read and write, with a geometry validator. Written against the specs, but not yet opened in QGIS, ArcGIS or SonarWiz.
+  Only WGS84 UTM is converted (no datum shifts).
+* `sidescan/safefile.py`: a damaged contacts or bottom-pick sidecar is copied to `<file>.damaged-<date time>` before it is replaced.
+* `docs/audit.md`: what the bug audit found, what was fixed, and the risks that are still open.
