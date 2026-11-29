@@ -931,6 +931,107 @@ def cmd_navcheck(args) -> int:
     return 0
 
 
+def _sbp_load(args):
+    """The sub-bottom traces of a SEG-Y or JSF file (chosen by the extension), and a one-line description of the file."""
+    from . import sbp as _sbp
+    from . import segy as _segy
+
+    ext = os.path.splitext(args.file)[1].lower()
+    step = max(1, int(args.step))
+    if ext in (".sgy", ".segy", ".seg"):
+        with _segy.SegyFile(args.file) as sg:
+            desc = sg.summary()
+            lines = [ln.rstrip() for ln in sg.textual_header.splitlines() if ln.strip()][:6]
+        tr = _sbp.read_segy(args.file, 0, args.max_traces, step)
+        return tr, desc, lines
+    if ext == ".jsf":
+        tr = _sbp.read_jsf(args.file, subsystem=args.subsystem, channel=args.channel, step=step, max_pings=args.max_traces)
+        return tr, f"{os.path.basename(args.file)}: JSF sub-bottom, subsystem {args.subsystem}", []
+    raise ValueError(f"cannot tell the file type from the extension {ext!r}: use .sgy / .segy (SEG-Y) or .jsf")
+
+
+def cmd_sbp(args) -> int:
+    """Sub-bottom profiler line (SEG-Y or JSF): a summary, a seabed pick and a section picture."""
+    from . import sbp as _sbp
+
+    with profiling.stage("read"):
+        tr, desc, text = _sbp_load(args)
+    print(desc)
+    for ln in text:
+        print("  | " + ln)
+    dt = np.median(tr.sample_interval_s) * 1e6
+    print(f"{tr.n_traces} traces read, up to {tr.max_samples} samples, sample interval {dt:g} us, "
+          f"delay {np.nanmin(tr.delay_s) * 1e3:.1f} to {np.nanmax(tr.delay_s) * 1e3:.1f} ms, trace length up to {np.nanmax(tr.end_s) * 1e3:.1f} ms two-way, "
+          f"{'envelope' if tr.is_envelope else 'oscillating signal (the envelope is taken)'}")
+    ok = np.isfinite(tr.x) & np.isfinite(tr.y)
+    if ok.any():
+        unit = "degrees" if tr.coord_kind == "geographic" else "m" if tr.coord_kind == "projected" else "?"
+        print(f"position ({tr.coord_kind}): x {np.nanmin(tr.x):.6f} to {np.nanmax(tr.x):.6f}, y {np.nanmin(tr.y):.6f} to {np.nanmax(tr.y):.6f} {unit}, "
+              f"{int(ok.sum())} of {tr.n_traces} traces have a position")
+    else:
+        print("position: none in the file")
+    if np.isfinite(tr.time).any():
+        print(f"time: {_iso(float(np.nanmin(tr.time)))} to {_iso(float(np.nanmax(tr.time)))}")
+    if tr.water_depth_m is not None and np.isfinite(tr.water_depth_m).any():
+        print(f"water depth recorded in the file: {np.nanmin(tr.water_depth_m):.1f} to {np.nanmax(tr.water_depth_m):.1f} m")
+    prefix = args.output or os.path.splitext(args.file)[0] + ".sbp"
+    os.makedirs(os.path.dirname(os.path.abspath(prefix)), exist_ok=True)
+    outs: List[str] = []
+    pick = None
+    with profiling.stage("seabed pick"):
+        try:
+            pick = _sbp.pick_seabed(tr, min_twt_s=(args.min_ms / 1e3 if args.min_ms is not None else None),
+                                    max_twt_s=(args.max_ms / 1e3 if args.max_ms is not None else None))
+            d = pick.depth_m(args.velocity)
+            fin = np.isfinite(d)
+            print(f"seabed pick (first pass, velocity {args.velocity:g} m/s): {np.nanmin(pick.twt_s) * 1e3:.1f} to {np.nanmax(pick.twt_s) * 1e3:.1f} ms two-way, "
+                  f"depth {np.nanmin(d):.1f} to {np.nanmax(d):.1f} m (median {np.nanmedian(d):.1f} m) on {int(fin.sum())} traces")
+        except _sbp.SbpError as e:
+            print(f"seabed pick skipped: {e}")
+    if args.pick_csv and pick is not None:
+        path = prefix + ".pick.csv"
+        d = pick.depth_m(args.velocity)
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["trace", "time_utc", "x", "y", "twt_ms", f"depth_m_at_{args.velocity:g}", "amplitude"])
+            for i in range(tr.n_traces):
+                w.writerow([int(tr.trace_index[i]), _iso(float(tr.time[i])), f"{tr.x[i]:.8f}", f"{tr.y[i]:.8f}",
+                            f"{pick.twt_s[i] * 1e3:.3f}", f"{d[i]:.2f}", f"{pick.amplitude[i]:.4g}"])
+        outs.append(path)
+    if not args.no_image:
+        with profiling.stage("image"):
+            gain = None if args.no_gain else {}
+            img = _sbp.make_image(tr, domain=args.domain, velocity=args.velocity, gain=gain, agc_window_s=(args.agc_ms / 1e3 if args.agc_ms else None),
+                                  dynamic_range_db=args.range_db, max_columns=args.max_columns, max_rows=1600)
+            import matplotlib
+
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+
+            fig, ax = plt.subplots(figsize=(13, 6))
+            ax.imshow(img.image, cmap=args.cmap, aspect="auto", extent=img.extent, origin="upper", vmin=0, vmax=1, interpolation="nearest")
+            if pick is not None:
+                have_dist = img.distance_m is not None and np.isfinite(img.distance_m).any()
+                xs = img.distance_m if have_dist else img.trace_pos
+                ys = np.interp(img.trace_pos, np.arange(tr.n_traces), img.overlay(pick))
+                ax.plot(xs, ys, color="red", lw=0.8, label="seabed pick (first pass)")
+                ax.legend(loc="lower right")
+            ax.set_xlabel("distance along the line (m)" if img.distance_m is not None and np.isfinite(img.distance_m).any() else "trace number")
+            ax.set_ylabel("two-way time (s)" if img.domain == "time" else f"depth (m) at {args.velocity:g} m/s")
+            ax.set_title(os.path.basename(args.file))
+            fig.tight_layout()
+            path = prefix + ".png"
+            fig.savefig(path, dpi=110)
+            plt.close(fig)
+            outs.append(path)
+    if args.export_segy:
+        n = _sbp.to_segy(tr, args.export_segy)
+        outs.append(f"{args.export_segy} ({n} traces)")
+    if outs:
+        print("wrote " + ", ".join(outs))
+    return 0
+
+
 def cmd_gui(args) -> int:
     from .gui import launch
 
@@ -1104,6 +1205,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     _add_gain_args(p)
     _add_nav_args(p)
     p.set_defaults(func=cmd_mosaic)
+
+    p = sub.add_parser("sbp", help="sub-bottom profiler line (SEG-Y or JSF): summary, first-pass seabed pick, section picture")
+    p.add_argument("file", help=".sgy / .segy (SEG-Y) or .jsf (sub-bottom subsystem)")
+    p.add_argument("-o", "--output", help="output prefix (default: <file>.sbp)")
+    p.add_argument("--subsystem", type=int, default=0, help="JSF: the sub-bottom subsystem (default 0)")
+    p.add_argument("--channel", type=int, default=None, help="JSF: one channel only")
+    p.add_argument("--step", type=int, default=1, help="read every N-th trace (long lines)")
+    p.add_argument("--max-traces", type=int, default=None, help="read only the first N traces")
+    p.add_argument("--velocity", type=float, default=1500.0, help="sound velocity for depths, m/s (default 1500)")
+    p.add_argument("--domain", choices=("time", "depth"), default="time", help="picture rows: two-way time (default) or depth")
+    p.add_argument("--no-gain", action="store_true", help="no time-varying gain in the picture")
+    p.add_argument("--agc", dest="agc_ms", type=float, default=None, metavar="MS", help="automatic gain control window in ms (default off)")
+    p.add_argument("--range-db", type=float, default=45.0, help="dynamic range of the picture in dB (default 45)")
+    p.add_argument("--min-ms", type=float, default=None, help="seabed pick: earliest two-way time, ms (skip the direct pulse)")
+    p.add_argument("--max-ms", type=float, default=None, help="seabed pick: latest two-way time, ms (skip the multiples)")
+    p.add_argument("--max-columns", type=int, default=4000, help="average traces so the picture is at most this wide (default 4000)")
+    p.add_argument("--cmap", default="gray_r", help="matplotlib colour map of the picture (default gray_r)")
+    p.add_argument("--pick-csv", action="store_true", help="also write the seabed pick as a CSV")
+    p.add_argument("--no-image", action="store_true", help="no picture, summary and pick only")
+    p.add_argument("--export-segy", metavar="FILE", help="also write the traces as a SEG-Y file (for example to convert a JSF)")
+    p.set_defaults(func=cmd_sbp)
 
     p = sub.add_parser("merge", help="merge several lines into one seamless mosaic (gain matching + blended overlaps)")
     p.add_argument("files", nargs="+", help="the line files, in any order")

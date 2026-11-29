@@ -868,3 +868,21 @@ These are building blocks for the later suite. They have tests, but no command o
   Only WGS84 UTM is converted (no datum shifts).
 * `sidescan/safefile.py`: a damaged contacts or bottom-pick sidecar is copied to `<file>.damaged-<date time>` before it is replaced.
 * `docs/audit.md`: what the bug audit found, what was fixed, and the risks that are still open.
+
+## Sub-bottom profiler lines (`sbp`)
+
+```
+python -m sidescan sbp "C:\SSS Kits\data\line1.sgy" --pick-csv
+python -m sidescan sbp "C:\SSS Kits\data\line1.jsf" --export-segy line1.sgy
+```
+
+Reads a SEG-Y (`.sgy`, `.segy`; rev 1 and the common rev 2 formats, either byte order) or the sub-bottom subsystem of a JSF file, prints what it
+found (traces, samples, sample interval, delay, position and time range, the first lines of the SEG-Y text header), picks the seabed (first pass:
+the strongest reflector, kept continuous), and writes `<file>.sbp.png`, a section with the pick drawn on it. `--pick-csv` also writes the pick
+(trace, time, position, two-way time, depth at `--velocity`, default 1500 m/s); `--export-segy` writes the traces as SEG-Y (to convert a JSF).
+Long lines: `--step N` reads every N-th trace, `--max-traces N` the first N. Picture: `--domain depth`, `--no-gain`, `--agc MS`, `--range-db`,
+`--cmap`. Seabed pick: `--min-ms` skips the direct pulse, `--max-ms` skips the multiples.
+
+Tested on synthetic files only, never on a real SEG-Y or JSF sub-bottom line. Where a file does not read right, send the printed summary (and, if you
+can, the first 3600 bytes of the SEG-Y) so the reader can be fixed. The JSF start depth is taken as a delay and the JSF sound speed field is not used:
+both are unconfirmed for sub-bottom. Details of the data layer: `docs/sbp.md`.
