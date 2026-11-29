@@ -20,6 +20,7 @@ from typing import Callable, Iterable, Iterator, List, Optional, Sequence, Tuple
 import numpy as np
 from scipy.ndimage import median_filter, uniform_filter1d
 
+from . import kernels as _kernels
 from . import streamnames
 from .model import Ping
 
@@ -368,7 +369,33 @@ def _bottom_geometry(r: np.ndarray, step: float, smooth_m: float, rise_m: float)
 
 def _bottom_pass(data: np.ndarray, r: np.ndarray, geo: Tuple[int, int, int], prior_i: np.ndarray, window: Tuple[float, float], *,
                  min_range_m: float, min_step_db: float, onset_frac: float) -> np.ndarray:
-    """One pass of the bottom pick over the rows of ``data`` (any block of pings: every row is picked on its own)."""
+    """One pass of the bottom pick over the rows of ``data`` (any block of pings: every row is picked on its own).
+
+    The rows are worked in blocks (a few thousand pings each, on several threads for a long line), and inside a block the
+    pick of every ping is made with array operations, not a Python loop over the pings. Every row is still picked on its own,
+    from the same filtered values, so the picks do not depend on the block size or on the thread count."""
+    n = data.shape[0]
+    out = np.full(n, np.nan)
+    if n == 0:
+        return out
+
+    def one(a: int, b: int) -> None:
+        out[a:b] = _bottom_pass_block(data[a:b], r, geo, prior_i[a:b], window, min_range_m=min_range_m, min_step_db=min_step_db,
+                                      onset_frac=onset_frac)
+
+    # blocks of at most _PASS_BLOCK_ROWS rows (cut at the worker split too, so every worker gets whole blocks)
+    fine = []
+    for a, b in _kernels.blocks(n, _PASS_BLOCK_ROWS):
+        fine += [(x, min(x + _PASS_BLOCK_ROWS, b)) for x in range(a, b, _PASS_BLOCK_ROWS)]
+    _kernels.run_blocks(one, fine)
+    return out
+
+
+_PASS_BLOCK_ROWS = 2048  # pings per block of the bottom pick (the filtered columns of a block are a few MB)
+
+
+def _bottom_pass_block(data: np.ndarray, r: np.ndarray, geo: Tuple[int, int, int], prior_i: np.ndarray, window: Tuple[float, float], *,
+                       min_range_m: float, min_step_db: float, onset_frac: float) -> np.ndarray:
     k, w, h = geo
     n, nb = data.shape
     margin = 2 * w + k + 16  # the filters below reach this far: columns this much outside the search windows cannot change a pick
@@ -384,22 +411,34 @@ def _bottom_pass(data: np.ndarray, r: np.ndarray, geo: Tuple[int, int, int], pri
     # only the columns the search can touch (plus the reach of the filters) are filtered: the same picks, a fraction of the work
     c0 = int(max(0, ilo[use].min() - margin))
     c1 = int(min(nb, ihi[use].max() + margin))
-    A = np.nan_to_num(data[:, c0:c1], nan=0.0)
+    rows = np.flatnonzero(use)
+    sub = data[:, c0:c1] if rows.size == n else data[rows, c0:c1]  # rows without a search window are not filtered at all
+    A = np.nan_to_num(sub, nan=0.0)
     S = uniform_filter1d(A, size=k, axis=1, mode="nearest") if k > 1 else A
-    L = (20.0 * np.log10(np.maximum(S, 1e-2))).astype(np.float32)
+    L = (20.0 * np.log10(np.maximum(S, 1e-2))).astype(np.float32, copy=False)
     M = uniform_filter1d(L, size=w, axis=1, mode="nearest")
     nl = L.shape[1]
     rise = np.zeros_like(M)
     rise[:, h : nl - h] = M[:, 2 * h :] - M[:, : nl - 2 * h]
-    for i in np.flatnonzero(use):
-        a, b = int(ilo[i]) - c0, int(ihi[i]) - c0
-        j = a + int(np.argmax(rise[i, a:b]))
-        before, after = M[i, j - h], M[i, j + h]
-        if after - before < min_step_db:
-            continue
-        thr = before + onset_frac * (after - before)
-        a0 = max(j - 2 * h, 0)
-        out[i] = r[c0 + a0 + int(np.argmax(L[i, a0 : j + 1] >= thr))]
+    a = (ilo[rows] - c0).astype(np.int64)
+    b = (ihi[rows] - c0).astype(np.int64)
+    col = np.arange(nl)
+    inside = (col[None, :] >= a[:, None]) & (col[None, :] < b[:, None])
+    j = np.argmax(np.where(inside, rise, np.float32(-np.inf)), axis=1)  # the first maximum of the rise inside each row's window
+    q = np.arange(rows.size)
+    before, after = M[q, j - h], M[q, j + h]
+    keep = ~((after - before) < min_step_db)
+    if not keep.any():
+        return out
+    q, j, before, after = q[keep], j[keep], before[keep], after[keep]
+    thr = before + onset_frac * (after - before)
+    a0 = np.maximum(j - 2 * h, 0)
+    width = int((j - a0).max()) + 1
+    cols = a0[:, None] + np.arange(width)[None, :]
+    ok = cols <= j[:, None]
+    hit = ok & (L[q[:, None], np.minimum(cols, nl - 1)] >= thr[:, None])
+    first = np.argmax(hit, axis=1)  # the first sample from the foot of the edge that reaches the onset level (0 if none does)
+    out[rows[q]] = r[c0 + a0 + first]
     return out
 
 
@@ -524,13 +563,13 @@ def gain_normalize(wf: Waterfall, window_pings: int = 301, range_smooth_m: float
     d = wf.data
     ok = np.isfinite(d)
     w = int(max(3, min(window_pings, d.shape[0])))
-    num = uniform_filter1d(np.where(ok, d, 0.0).astype(np.float32), size=w, axis=0, mode="nearest")
-    den = uniform_filter1d(ok.astype(np.float32), size=w, axis=0, mode="nearest")
+    num = _kernels.uniform_filter1d_blocks(np.where(ok, d, 0.0).astype(np.float32), w, 0)
+    den = _kernels.uniform_filter1d_blocks(ok.astype(np.float32), w, 0)
     with np.errstate(invalid="ignore", divide="ignore"):
         mean = num / np.maximum(den, 1e-3)
     k = max(1, int(round(range_smooth_m / abs(wf.range_step))))
     if k > 1:
-        mean = uniform_filter1d(mean, size=k, axis=1, mode="nearest")
+        mean = _kernels.uniform_filter1d_blocks(mean, k, 1)
     with np.errstate(invalid="ignore", divide="ignore"):
         out = d / np.maximum(mean, 1e-9)
     out[~ok] = np.nan
@@ -591,9 +630,10 @@ def destripe(
     if n < 5 or nbc < 1:
         return wf
     S = np.full((n, nbc), np.nan, np.float32)
-    chunk = max(1, int(2e7 // max(nb, 1)))
-    for r0 in range(0, n, chunk):
-        blk = d[r0 : r0 + chunk]
+    parts = _row_parts(n, nb)
+
+    def block_levels(r0: int, r1: int) -> None:
+        blk = d[r0:r1]
         ok = np.isfinite(blk) & (blk > 0)
         with np.errstate(divide="ignore", invalid="ignore"):
             L = np.where(ok, 20.0 * np.log10(np.where(ok, blk, 1.0)), 0.0)
@@ -604,7 +644,9 @@ def destripe(
         sums = L.reshape(L.shape[0], nbc, k).sum(axis=2)
         cnt = ok.reshape(ok.shape[0], nbc, k).sum(axis=2)
         with np.errstate(invalid="ignore", divide="ignore"):
-            S[r0 : r0 + chunk] = np.where(cnt >= max(2, k // 2), sums / np.maximum(cnt, 1), np.nan)
+            S[r0:r1] = np.where(cnt >= max(2, k // 2), sums / np.maximum(cnt, 1), np.nan)
+
+    _kernels.run_blocks(block_levels, parts)
     have = np.isfinite(S)
     if not have.any():
         return wf
@@ -613,7 +655,7 @@ def destripe(
         col_med = np.nanmedian(np.where(have, S, np.nan), axis=0)
     col_med = np.where(np.isfinite(col_med), col_med, 0.0)
     Sf = np.where(have, S, col_med[None, :])
-    T = median_filter(Sf, size=(max(int(window_pings), 3), 1), mode="nearest")
+    T = median_along_pings(Sf, max(int(window_pings), 3))
     C = np.where(have, T - Sf, 0.0)
     if protect_blocks > 1 and nbc > 1:
         C = median_filter(C, size=(1, int(protect_blocks)), mode="nearest")
@@ -626,11 +668,42 @@ def destripe(
     span = np.maximum(xc[i1] - xc[i0], 1e-6) if nbc > 1 else np.ones(nb)
     t = np.clip((x - xc[i0]) / span, 0.0, 1.0).astype(np.float32) if nbc > 1 else np.zeros(nb, np.float32)
     out = np.empty_like(d, dtype=np.float32)
-    for r0 in range(0, n, chunk):
-        c = C[r0 : r0 + chunk]
+
+    def block_apply(r0: int, r1: int) -> None:
+        c = C[r0:r1]
         corr = c[:, i0] * (1.0 - t)[None, :] + c[:, i1] * t[None, :]
-        out[r0 : r0 + chunk] = d[r0 : r0 + chunk] * np.float32(10.0) ** (corr / np.float32(20.0))
+        out[r0:r1] = d[r0:r1] * np.float32(10.0) ** (corr / np.float32(20.0))
+
+    _kernels.run_blocks(block_apply, parts)
     return replace(wf, data=out)
+
+
+def _row_parts(n: int, nb: int, cap: int = 4_000_000, min_rows: int = 256) -> List[Tuple[int, int]]:
+    """Blocks of rows for the stages that work on ``(rows, nb)`` temporaries: at most ``cap`` cells each (a few MB per
+    temporary, so the blocks stay in the cache and several threads do not add up to a large memory), and enough of them to
+    share between the worker threads."""
+    rows = max(1, int(cap // max(nb, 1)))
+    out: List[Tuple[int, int]] = []
+    for a, b in _kernels.blocks(n, min_rows):
+        out += [(x, min(x + rows, b)) for x in range(a, b, rows)]
+    return out
+
+
+def median_along_pings(x: np.ndarray, window: int) -> np.ndarray:
+    """``scipy.ndimage.median_filter(x, size=(window, 1), mode="nearest")`` for a 2-D array without NaN: every column is
+    filtered as a 1-D series (scipy has a much faster path for that, 10-15 x on a long line), which gives the same values (a median
+    is one of the window's own values, so it does not depend on how it is found)."""
+    x = np.asarray(x)
+    if x.ndim != 2 or x.shape[0] < 2 * window or not np.isfinite(x).all():
+        return median_filter(x, size=(window, 1), mode="nearest")
+    out = np.empty_like(x)
+
+    def cols(a: int, b: int) -> None:
+        for j in range(a, b):
+            out[:, j] = median_filter(np.ascontiguousarray(x[:, j]), size=window, mode="nearest")
+
+    _kernels.run_blocks(cols, _kernels.blocks(x.shape[1], 4))
+    return out
 
 
 def tvg(wf: Waterfall, spreading: float = 20.0, absorption_db_per_km: float = 0.0) -> Waterfall:

@@ -1,0 +1,275 @@
+"""Reference copies of the functions as they were before the speed work (verbatim from the commit before it), kept so that
+the tests can assert that the faster versions give the same numbers. Not used by the package."""
+from __future__ import annotations
+
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+import warnings
+from dataclasses import replace
+
+import numpy as np
+from scipy.ndimage import median_filter, uniform_filter1d
+
+from sidescan import processing as P
+from sidescan.processing import Waterfall, _fill_nan_1d, _bottom_geometry
+
+
+def _smooth_track(x: np.ndarray, size: int) -> np.ndarray:
+    if not np.isfinite(x).any():
+        return x
+    return median_filter(_fill_nan_1d(x), size=max(size, 1), mode="nearest")
+
+
+def detect_bottom(
+    wf: Waterfall,
+    prior: Optional[np.ndarray] = None,
+    *,
+    smooth_m: float = 0.3,
+    rise_m: float = 1.0,
+    min_range_m: float = 4.0,
+    min_step_db: float = 6.0,
+    onset_frac: float = 0.10,
+    median_pings: int = 11,
+    smooth_pings: int = 9,
+) -> np.ndarray:
+    """Pick the first seabed return (height above the seabed, metres) for every ping.
+
+    Works in dB: find the steepest rise (mean level over ``rise_m`` after vs before) inside a
+    search window, then place the onset where the smoothed trace first climbs ``onset_frac`` of the way up
+    that step (``onset_frac``). The window is 0.7-1.3 x ``prior`` (e.g. the sonar-reported altitude) when given,
+    otherwise ``min_range_m`` to half the range (min_range_m skips transmit ring-down). A second
+    pass narrows the window around the median-filtered first pass. Pings whose best step is
+    below ``min_step_db`` get no pick (NaN) and are filled from neighbours. The result is median
+    filtered then mean filtered (``smooth_pings``) because ground-range conversion amplifies pick
+    jitter near nadir.
+    """
+    if wf.range_type != "slant":
+        raise ValueError("bottom detection needs slant-range data")
+    geo = _bottom_geometry(wf.range_m, wf.range_step, smooth_m, rise_m)
+    n = wf.data.shape[0]
+    prior_arr = np.full(n, np.nan) if prior is None else np.asarray(prior, dtype=float)
+    kw = dict(min_range_m=min_range_m, min_step_db=min_step_db, onset_frac=onset_frac)
+    first = _smooth_track(_bottom_pass(wf.data, wf.range_m, geo, prior_arr, (0.7, 1.3), **kw), median_pings)
+    second = _bottom_pass(wf.data, wf.range_m, geo, first, (0.85, 1.15), **kw)
+    track = _smooth_track(second, median_pings)
+    if smooth_pings > 1 and np.isfinite(track).all():
+        track = uniform_filter1d(track, size=smooth_pings, mode="nearest")  # altitude changes slowly
+    return track
+
+
+def _bottom_pass(data: np.ndarray, r: np.ndarray, geo: Tuple[int, int, int], prior_i: np.ndarray, window: Tuple[float, float], *,
+                 min_range_m: float, min_step_db: float, onset_frac: float) -> np.ndarray:
+    """One pass of the bottom pick over the rows of ``data`` (any block of pings: every row is picked on its own)."""
+    k, w, h = geo
+    n, nb = data.shape
+    margin = 2 * w + k + 16  # the filters below reach this far: columns this much outside the search windows cannot change a pick
+    has = np.isfinite(prior_i) & (prior_i > 0)
+    lo = np.where(has, window[0] * np.where(has, prior_i, 1.0), max(min_range_m, r[0]))
+    hi = np.where(has, window[1] * np.where(has, prior_i, 1.0), r[0] + 0.5 * (r[-1] - r[0]))
+    ilo = np.maximum(np.searchsorted(r, lo), h)
+    ihi = np.minimum(np.searchsorted(r, hi), nb - h)
+    use = (ihi - ilo) >= 3
+    out = np.full(n, np.nan)
+    if not use.any():
+        return out
+    # only the columns the search can touch (plus the reach of the filters) are filtered: the same picks, a fraction of the work
+    c0 = int(max(0, ilo[use].min() - margin))
+    c1 = int(min(nb, ihi[use].max() + margin))
+    A = np.nan_to_num(data[:, c0:c1], nan=0.0)
+    S = uniform_filter1d(A, size=k, axis=1, mode="nearest") if k > 1 else A
+    L = (20.0 * np.log10(np.maximum(S, 1e-2))).astype(np.float32)
+    M = uniform_filter1d(L, size=w, axis=1, mode="nearest")
+    nl = L.shape[1]
+    rise = np.zeros_like(M)
+    rise[:, h : nl - h] = M[:, 2 * h :] - M[:, : nl - 2 * h]
+    for i in np.flatnonzero(use):
+        a, b = int(ilo[i]) - c0, int(ihi[i]) - c0
+        j = a + int(np.argmax(rise[i, a:b]))
+        before, after = M[i, j - h], M[i, j + h]
+        if after - before < min_step_db:
+            continue
+        thr = before + onset_frac * (after - before)
+        a0 = max(j - 2 * h, 0)
+        out[i] = r[c0 + a0 + int(np.argmax(L[i, a0 : j + 1] >= thr))]
+    return out
+
+
+def estimate_altitude(port: Waterfall, stbd: Optional[Waterfall] = None, *, use_header: bool = True, **kw) -> np.ndarray:
+    """Altitude above seabed per ping from bottom picks on both sides.
+
+    Takes the earlier of the two picks (the nearest seabed returns first, and the starboard/port
+    onset is often more gradual on one side); uses the sonar-reported altitude as the search prior.
+    """
+    prior = port.altitude if use_header and np.isfinite(port.altitude).any() else None
+    picks = [detect_bottom(port, prior, **kw)]
+    if stbd is not None:
+        picks.append(detect_bottom(stbd, prior, **kw))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        return np.nanmin(np.vstack(picks), axis=0)
+
+
+def slant_to_ground(wf: Waterfall, altitude: np.ndarray, *, step_m: Optional[float] = None, h_ref: Optional[float] = None) -> Waterfall:
+    """Flat-seabed slant-range correction: ground = sqrt(slant^2 - altitude^2).
+
+    Output columns start at nadir (ground range 0). Water-column samples are dropped. Rows
+    with no altitude are left blank. Assumes a flat seabed; relief and fish attitude are ignored.
+    """
+    if wf.range_type == "ground":
+        return wf
+    altitude = np.asarray(altitude, dtype=float)
+    r = wf.range_m
+    step = step_m or wf.range_step
+    if h_ref is None:  # the median altitude sets the extent of the ground-range grid (port and starboard may share one)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=RuntimeWarning)
+            h_ref = float(np.nanmedian(altitude))
+        if not np.isfinite(h_ref):
+            raise ValueError("no sonar altitude for this line: the seabed could not be picked and the file has no usable altitude; "
+                             "give one with --bottom header (if the file has an altitude) or --bottom-fixed METRES")
+    g_max = float(np.sqrt(max(r[-1] ** 2 - h_ref**2, 0.0)))
+    g = np.arange(0.0, g_max + step * 0.5, step)
+    out = np.full((wf.n_pings, g.size), np.nan, np.float32)
+    for i in range(wf.n_pings):
+        h = altitude[i]
+        if not np.isfinite(h):
+            continue
+        out[i] = np.interp(np.sqrt(g * g + h * h), r, wf.data[i], left=np.nan, right=np.nan)
+    return replace(wf, data=out, range_m=g, range_type="ground")
+
+
+def decimate_range(wf: Waterfall, factor: int) -> Waterfall:
+    """Average ``factor`` neighbouring range bins (linear amplitude, valid samples only; NaN where a block has none). The range of a
+    block is the mean of its bins. A last partial block is dropped. The same average the mosaic takes of the bins of a cell."""
+    f = int(factor)
+    if f <= 1 or wf.n_bins < 2 * f:
+        return wf
+    n, m = wf.data.shape
+    nb = m // f
+    out = np.empty((n, nb), np.float32)
+    rows = max(1, int(2e7 // max(m, 1)))
+    for r0 in range(0, n, rows):
+        blk = wf.data[r0 : r0 + rows, : nb * f]
+        ok = np.isfinite(blk)
+        v = np.where(ok, blk, 0.0).astype(np.float32).reshape(blk.shape[0], nb, f).sum(axis=2)
+        c = ok.reshape(blk.shape[0], nb, f).sum(axis=2)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out[r0 : r0 + rows] = np.where(c > 0, v / np.maximum(c, 1), np.nan)
+    return replace(wf, data=out, range_m=wf.range_m[: nb * f].reshape(nb, f).mean(axis=1))
+
+
+def gain_normalize(wf: Waterfall, window_pings: int = 301, range_smooth_m: float = 2.0) -> Waterfall:
+    """Empirical gain normalisation: divide each range bin by its running mean over pings.
+
+    Flattens the across-track brightness trend (spreading, absorption, beam pattern) so
+    that the image mean is ~1. Best applied after :func:`slant_to_ground`.
+    """
+    d = wf.data
+    ok = np.isfinite(d)
+    w = int(max(3, min(window_pings, d.shape[0])))
+    num = uniform_filter1d(np.where(ok, d, 0.0).astype(np.float32), size=w, axis=0, mode="nearest")
+    den = uniform_filter1d(ok.astype(np.float32), size=w, axis=0, mode="nearest")
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mean = num / np.maximum(den, 1e-3)
+    k = max(1, int(round(range_smooth_m / abs(wf.range_step))))
+    if k > 1:
+        mean = uniform_filter1d(mean, size=k, axis=1, mode="nearest")
+    with np.errstate(invalid="ignore", divide="ignore"):
+        out = d / np.maximum(mean, 1e-9)
+    out[~ok] = np.nan
+    return replace(wf, data=out.astype(np.float32))
+
+
+def equalize_ping_gain(wf: Waterfall, window_pings: int = 31) -> Waterfall:
+    """Remove ping-to-ping gain jitter (horizontal stripes) while keeping slow trends.
+
+    Each ping's mean level (dB over its valid bins) is brought to the running median of that
+    level over ``window_pings`` pings. Apply per side, after :func:`slant_to_ground`.
+    """
+    d = wf.data
+    n = d.shape[0]
+    rows = max(1, int(2e7 // max(d.shape[1], 1)))  # blocks of pings: the same per-ping numbers without whole-array copies
+    m = np.empty(n, dtype=d.dtype if d.dtype.kind == "f" else np.float64)
+    for r0 in range(0, n, rows):
+        with np.errstate(invalid="ignore", divide="ignore"):
+            L = 20.0 * np.log10(d[r0 : r0 + rows])
+        L[~np.isfinite(L)] = np.nan
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=RuntimeWarning)
+            m[r0 : r0 + rows] = np.nanmean(L, axis=1)
+    if not np.isfinite(m).any():
+        return wf
+    trend = median_filter(_fill_nan_1d(m), size=max(int(window_pings), 1), mode="nearest")
+    corr = np.nan_to_num(trend - m, nan=0.0)
+    out = np.empty(d.shape, np.float32)
+    for r0 in range(0, n, rows):
+        out[r0 : r0 + rows] = (d[r0 : r0 + rows] * (10.0 ** (corr[r0 : r0 + rows] / 20.0))[:, None]).astype(np.float32)
+    return replace(wf, data=out)
+
+
+def destripe(
+    wf: Waterfall,
+    window_pings: int = 61,
+    range_block_m: float = 4.0,
+    protect_blocks: int = 3,
+    max_correction_db: float = 6.0,
+) -> Waterfall:
+    """Remove ping-to-ping brightness stripes that depend on range (typically strongest near nadir).
+
+    :func:`equalize_ping_gain` applies one gain per ping; real stripes (towfish pitch/roll/heave
+    changing the incidence angle and beam footprint) differ with range. Here every ping's level
+    is measured in blocks of ``range_block_m`` (dB), compared with the running median of the same
+    block over ``window_pings`` pings (keep it well above the stripe period: ~5 s = 17 pings),
+    and the difference is applied as a smooth, range-dependent gain.
+
+    Slower brightness changes (longer than the window) and anything that does not repeat across
+    neighbouring range blocks survive: the correction is median-filtered over ``protect_blocks``
+    blocks across range so a compact target (rock, wreck, cable) is not equalised away, and it
+    is limited to ``max_correction_db``. Apply per side after :func:`slant_to_ground`.
+    """
+    d = wf.data
+    n, nb = d.shape
+    k = int(max(2, round(range_block_m / abs(wf.range_step))))
+    nbc = int(np.ceil(nb / k))
+    if n < 5 or nbc < 1:
+        return wf
+    S = np.full((n, nbc), np.nan, np.float32)
+    chunk = max(1, int(2e7 // max(nb, 1)))
+    for r0 in range(0, n, chunk):
+        blk = d[r0 : r0 + chunk]
+        ok = np.isfinite(blk) & (blk > 0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            L = np.where(ok, 20.0 * np.log10(np.where(ok, blk, 1.0)), 0.0)
+        pad = nbc * k - nb
+        if pad:
+            L = np.pad(L, ((0, 0), (0, pad)))
+            ok = np.pad(ok, ((0, 0), (0, pad)))
+        sums = L.reshape(L.shape[0], nbc, k).sum(axis=2)
+        cnt = ok.reshape(ok.shape[0], nbc, k).sum(axis=2)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            S[r0 : r0 + chunk] = np.where(cnt >= max(2, k // 2), sums / np.maximum(cnt, 1), np.nan)
+    have = np.isfinite(S)
+    if not have.any():
+        return wf
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)  # blocks with no data at all
+        col_med = np.nanmedian(np.where(have, S, np.nan), axis=0)
+    col_med = np.where(np.isfinite(col_med), col_med, 0.0)
+    Sf = np.where(have, S, col_med[None, :])
+    T = median_filter(Sf, size=(max(int(window_pings), 3), 1), mode="nearest")
+    C = np.where(have, T - Sf, 0.0)
+    if protect_blocks > 1 and nbc > 1:
+        C = median_filter(C, size=(1, int(protect_blocks)), mode="nearest")
+    C = np.clip(C, -max_correction_db, max_correction_db).astype(np.float32)
+    # linear interpolation of the block corrections to every range bin
+    xc = (np.arange(nbc) + 0.5) * k - 0.5
+    x = np.arange(nb, dtype=np.float32)
+    i1 = np.clip(np.searchsorted(xc, x, side="right"), 1, max(nbc - 1, 1))
+    i0 = np.maximum(i1 - 1, 0)
+    span = np.maximum(xc[i1] - xc[i0], 1e-6) if nbc > 1 else np.ones(nb)
+    t = np.clip((x - xc[i0]) / span, 0.0, 1.0).astype(np.float32) if nbc > 1 else np.zeros(nb, np.float32)
+    out = np.empty_like(d, dtype=np.float32)
+    for r0 in range(0, n, chunk):
+        c = C[r0 : r0 + chunk]
+        corr = c[:, i0] * (1.0 - t)[None, :] + c[:, i1] * t[None, :]
+        out[r0 : r0 + chunk] = d[r0 : r0 + chunk] * np.float32(10.0) ** (corr / np.float32(20.0))
+    return replace(wf, data=out)

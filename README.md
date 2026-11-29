@@ -886,3 +886,13 @@ Long lines: `--step N` reads every N-th trace, `--max-traces N` the first N. Pic
 Tested on synthetic files only, never on a real SEG-Y or JSF sub-bottom line. Where a file does not read right, send the printed summary (and, if you
 can, the first 3600 bytes of the SEG-Y) so the reader can be fixed. The JSF start depth is taken as a delay and the JSF sound speed field is not used:
 both are unconfirmed for sub-bottom. Details of the data layer: `docs/sbp.md`.
+
+## Speed pass on the conditioning stages (`docs/speed.md`)
+
+The seabed pick, the angle flattening, destripe, nadir fill and the navigation filter were rewritten to be faster with the same numbers: the old
+code is kept in `tests/test_speed_ref_*.py` and the new code must equal it bit for bit (the Numba Kalman loop, used with `--engine numba`, agrees
+to about 1e-15 relative instead). Measured only on synthetic data on 2 cores (30000 pings x 4000 samples per side, whole `condition()` chain
+20.7 s to 8.5 s, angle flatten 12.9 s to 1.6 s); the speed on a real line on a 12-core PC is not measured yet. Row blocks run on up to 6 threads
+(`SIDESCAN_ROW_THREADS`; `SIDESCAN_THREADS=1` switches the threads off). With several lines at once (`mosaic` with `--jobs`) set
+`SIDESCAN_ROW_THREADS=1` so the lines do not fight for the cores. The compiled Kalman loop has never been run under Numba here; if it fails to
+compile the code falls back to NumPy.

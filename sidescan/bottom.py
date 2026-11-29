@@ -24,6 +24,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from scipy.ndimage import median_filter, uniform_filter1d
 
+from . import kernels as _kernels
 from . import processing as P
 from . import safefile
 
@@ -131,28 +132,50 @@ def detect_threshold(wf: P.Waterfall, prior: np.ndarray, *, blanking_m: float = 
     nothing qualifies."""
     r = wf.range_m
     step = wf.range_step
-    A = np.nan_to_num(wf.data, nan=0.0)
+    data = wf.data
+    n, nb = data.shape
     k = max(1, int(round(smooth_m / step)))
-    S = uniform_filter1d(A, size=k, axis=1, mode="nearest") if k > 1 else A
-    L = (20.0 * np.log10(np.maximum(S, 1e-2))).astype(np.float32)
-    n = L.shape[0]
-    out = np.full(n, np.nan)
     d = max(1, int(duration))
-    kern = np.ones(d)
-    for i in range(n):
-        p = prior[i]
-        if not np.isfinite(p) or p <= 0:
-            continue
-        ilo = int(np.searchsorted(r, max(blanking_m, r[0])))
-        iref0, iref1 = int(np.searchsorted(r, p)), int(np.searchsorted(r, p + 5.0))
-        ihi = min(iref1, L.shape[1])
-        if iref1 - iref0 < 3 or ihi - ilo < d + 2:
-            continue
-        ref = float(np.percentile(L[i, iref0:iref1], 90))
-        above = (L[i, ilo:ihi] >= ref - threshold_db).astype(float)
-        run = np.convolve(above, kern, mode="valid") >= d
-        if run.any():
-            out[i] = r[ilo + int(np.argmax(run))]
+    prior = np.asarray(prior, float)
+    out = np.full(n, np.nan)
+    good = np.isfinite(prior) & (prior > 0)
+    p = np.where(good, prior, 0.0)
+    ilo = int(np.searchsorted(r, max(blanking_m, r[0])))
+    iref0, iref1 = np.searchsorted(r, p), np.searchsorted(r, p + 5.0)
+    ihi = np.minimum(iref1, nb)
+    use = good & ((iref1 - iref0) >= 3) & ((ihi - ilo) >= d + 2)
+    margin = k + 2  # how far the smoothing reaches: columns this far outside the windows cannot change a value inside them
+    rows_all = np.flatnonzero(use)
+    block = 2048
+
+    def part(a: int, b: int) -> None:
+        for s0 in range(a, b, block):
+            rows = rows_all[s0 : min(s0 + block, b)]
+            c0 = int(max(0, min(ilo, int(iref0[rows].min())) - margin))
+            c1 = int(min(nb, int(ihi[rows].max()) + margin))
+            A = np.nan_to_num(data[rows, c0:c1], nan=0.0)  # only the columns the windows use (the same values there)
+            S = uniform_filter1d(A, size=k, axis=1, mode="nearest") if k > 1 else A
+            L = (20.0 * np.log10(np.maximum(S, 1e-2))).astype(np.float32, copy=False)
+            m = rows.size
+            ref = np.empty(m)
+            wlen = iref1[rows] - iref0[rows]
+            for ln in np.unique(wlen):  # rows whose reference window has the same length are one percentile call
+                sel = np.flatnonzero(wlen == ln)
+                cols = (iref0[rows[sel]] - c0)[:, None] + np.arange(int(ln))[None, :]
+                ref[sel] = np.percentile(L[sel[:, None], cols], 90, axis=1)
+            thr = (ref - threshold_db).astype(np.float32)
+            width = int((ihi[rows] - ilo).max())
+            cols = (ilo - c0) + np.arange(width)
+            live = np.arange(width)[None, :] < (ihi[rows] - ilo)[:, None]
+            above = (L[:, cols] >= thr[:, None]) & live
+            cs = np.zeros((m, width + 1), np.int32)
+            np.cumsum(above, axis=1, out=cs[:, 1:])
+            run = (cs[:, d:] - cs[:, :-d] if width >= d else np.zeros((m, 0), np.int32)) >= d  # d samples in a row
+            hit = run.any(axis=1)
+            first = np.argmax(run, axis=1)
+            out[rows[hit]] = r[ilo + first[hit]]
+
+    _kernels.run_blocks(part, _kernels.blocks(rows_all.size, block, per_worker=1) if rows_all.size else [])
     return out
 
 

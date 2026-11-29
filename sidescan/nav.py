@@ -33,6 +33,7 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 from scipy.linalg import expm
 
+from . import kernels as _kernels
 from .geo import smooth_positions, utm_to_latlon
 
 # ----------------------------------------------------------------------------------------
@@ -407,64 +408,80 @@ def filter_fixes(
             P0[ib[ax], ib[ax]] = sig_b**2
             P0[ib[ax] + 1, ib[ax] + 1] = (a * sig_b) ** 2
 
-    by_step: Dict[int, list] = {}
-    for i, k in enumerate(k_of):
-        by_step.setdefault(int(k), []).append(i)
+    # the fixes of every grid step (in the order they came), and the row of h of each fix and axis: worked out once, not in the loop
+    order = np.argsort(k_of, kind="stable")
+    starts = np.searchsorted(k_of[order], np.arange(n + 1))
+    nfix = zE.size
+    h_fix = np.zeros((nfix, 2, ns))
+    zz = np.stack([zE, zN], axis=1)
+    for ax in (0, 1):
+        h_fix[:, ax, ip[ax]] = 1.0
+        h_fix[:, ax, iv[ax]] = dlt
+        if nb == 4:
+            h_fix[:, ax, ib[ax]] = 1.0
+    h_nh = np.zeros((n, ns))
+    if use_nh:
+        h_nh[:, iv[0]] = cth
+        h_nh[:, iv[1]] = -sth
+    unit_scale = bool(np.all(s_grid == 1.0))  # (s^2 - 1) * Qbias is then exactly zero
+    ip_a, iv_a = np.asarray(ip, np.int64), np.asarray(iv, np.int64)
+    ib_a = np.asarray(ib if nb == 4 else (-1, -1), np.int64)
 
     def run(R: np.ndarray):
+        out = _kernels.kalman_rts(F, Q, Qbias, s_grid, x0, P0, ip_a, iv_a, ib_a, nb, order, starts, dlt, zz, R, use_nh,
+                                  cth if use_nh else np.zeros(n), sth if use_nh else np.zeros(n), r_nh if use_nh else 0.0)
+        if out is not None:  # compiled (or plain-Python) loop: the same filter, summed in another order
+            return out
         x = x0.copy()
         P = P0.copy()
         xp = np.empty((n, ns))
         Pp = np.empty((n, ns, ns))
         xf = np.empty((n, ns))
         Pf = np.empty((n, ns, ns))
-        h = np.zeros(ns)
+        Ft = F.T
+        outer = np.multiply.outer
+        ord_l, st_l = order.tolist(), starts.tolist()
         for k in range(n):
             if k > 0:
                 x = F @ x
-                P = F @ P @ F.T + Q + (s_grid[k] ** 2 - 1.0) * Qbias
+                P = F @ P @ Ft + Q
+                if not unit_scale:
+                    P = P + (s_grid[k] ** 2 - 1.0) * Qbias
             xp[k], Pp[k] = x, P
-            for i in by_step.get(k, ()):
-                for ax, z in ((0, zE), (1, zN)):
-                    h[:] = 0.0
-                    h[ip[ax]] = 1.0
-                    h[iv[ax]] = dlt[i]
-                    if nb == 4:
-                        h[ib[ax]] = 1.0
+            for t in range(st_l[k], st_l[k + 1]):
+                i = ord_l[t]
+                for ax in (0, 1):
+                    h = h_fix[i, ax]
                     Ph = P @ h
                     s = h @ Ph + R[i]
                     K = Ph / s
-                    x = x + K * (z[i] - h @ x)
-                    P = P - np.outer(K, Ph)
+                    x = x + K * (zz[i, ax] - h @ x)
+                    P = P - outer(K, Ph)
             if use_nh:
-                h[:] = 0.0
-                h[iv[0]] = cth[k]
-                h[iv[1]] = -sth[k]
+                h = h_nh[k]
                 Ph = P @ h
                 s = h @ Ph + r_nh
                 K = Ph / s
                 x = x + K * (0.0 - h @ x)
-                P = P - np.outer(K, Ph)
+                P = P - outer(K, Ph)
             P = 0.5 * (P + P.T)
             xf[k], Pf[k] = x, P
-        # RTS smoother
+        # RTS smoother: the gains do not depend on the smoothed values, so they are all solved at once
         xs = xf.copy()
         Ps = Pf.copy()
-        for k in range(n - 2, -1, -1):
-            C = np.linalg.solve(Pp[k + 1], F @ Pf[k]).T
-            xs[k] = xf[k] + C @ (xs[k + 1] - xp[k + 1])
-            Ps[k] = Pf[k] + C @ (Ps[k + 1] - Pp[k + 1]) @ C.T
+        if n > 1:
+            Cs = np.linalg.solve(Pp[1:], F @ Pf[:-1]).transpose(0, 2, 1)
+            for k in range(n - 2, -1, -1):
+                C = Cs[k]
+                xs[k] = xf[k] + C @ (xs[k + 1] - xp[k + 1])
+                Ps[k] = Pf[k] + C @ (Ps[k + 1] - Pp[k + 1]) @ C.T
         return xs, Ps
 
     def residuals(xs: np.ndarray):
-        rE = np.empty(zE.size)
-        rN = np.empty(zN.size)
-        for i, k in enumerate(k_of):
-            s = xs[k]
-            mE = s[ip[0]] + dlt[i] * s[iv[0]] + (s[ib[0]] if nb == 4 else 0.0)
-            mN = s[ip[1]] + dlt[i] * s[iv[1]] + (s[ib[1]] if nb == 4 else 0.0)
-            rE[i], rN[i] = zE[i] - mE, zN[i] - mN
-        return rE, rN
+        sx = xs[k_of]
+        mE = sx[:, ip[0]] + dlt * sx[:, iv[0]] + (sx[:, ib[0]] if nb == 4 else 0.0)
+        mN = sx[:, ip[1]] + dlt * sx[:, iv[1]] + (sx[:, ib[1]] if nb == 4 else 0.0)
+        return zE - mE, zN - mN
 
     w = np.ones(zE.size)
     xs, Ps = run((sig_w * s_fix) ** 2)

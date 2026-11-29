@@ -24,8 +24,8 @@ from dataclasses import dataclass, replace
 from typing import Optional, Tuple
 
 import numpy as np
-from scipy.ndimage import uniform_filter1d
 
+from . import kernels as _kernels
 from . import processing as P
 from . import profiling
 
@@ -157,15 +157,20 @@ def _block_sums(d: np.ndarray, f: int, rows: int = 512) -> Tuple[np.ndarray, np.
     S = np.empty((n, nb), np.float32)
     C = np.empty((n, nb), np.float32)
     full = (m // f) * f
-    for r0 in range(0, n, rows):
-        blk = d[r0 : r0 + rows]
-        ok = np.isfinite(blk)
-        v = np.where(ok, blk, 0.0).astype(np.float32)
-        S[r0 : r0 + rows, : m // f] = v[:, :full].reshape(v.shape[0], m // f, f).sum(axis=2)
-        C[r0 : r0 + rows, : m // f] = ok[:, :full].reshape(ok.shape[0], m // f, f).sum(axis=2)
-        if full < m:
-            S[r0 : r0 + rows, -1] = v[:, full:].sum(axis=1)
-            C[r0 : r0 + rows, -1] = ok[:, full:].sum(axis=1)
+
+    def part(a: int, b: int) -> None:
+        for r0 in range(a, b, rows):
+            r1 = min(r0 + rows, b)
+            blk = d[r0:r1]
+            ok = np.isfinite(blk)
+            v = np.where(ok, blk, 0.0).astype(np.float32)
+            S[r0:r1, : m // f] = v[:, :full].reshape(v.shape[0], m // f, f).sum(axis=2)
+            C[r0:r1, : m // f] = ok[:, :full].reshape(ok.shape[0], m // f, f).sum(axis=2)
+            if full < m:
+                S[r0:r1, -1] = v[:, full:].sum(axis=1)
+                C[r0:r1, -1] = ok[:, full:].sum(axis=1)
+
+    _kernels.run_blocks(part, _kernels.blocks(n, 4 * rows))
     return S, C
 
 
@@ -183,10 +188,10 @@ def _egn_reduced(wf: P.Waterfall, window_pings: int, k: int, f: int, max_gain_db
     Sf, Cf = S / f, C / f  # per-sample means over the valid samples of the block, and the valid fraction
 
     def profile(w: int) -> np.ndarray:
-        den = uniform_filter1d(Cf, size=w, axis=0, mode="nearest")
+        den = _kernels.uniform_filter1d_blocks(Cf, w, 0)
         with np.errstate(invalid="ignore", divide="ignore"):
-            mean = uniform_filter1d(Sf, size=w, axis=0, mode="nearest") / np.maximum(den, 1e-3)
-        return uniform_filter1d(mean, size=kb, axis=1, mode="nearest") if kb > 1 else mean
+            mean = _kernels.uniform_filter1d_blocks(Sf, w, 0) / np.maximum(den, 1e-3)
+        return _kernels.uniform_filter1d_blocks(mean, kb, 1) if kb > 1 else mean
 
     w = n if not window_pings else int(max(3, min(window_pings, n)))
     mean = profile(w)
@@ -204,10 +209,16 @@ def _egn_reduced(wf: P.Waterfall, window_pings: int, k: int, f: int, max_gain_db
     j0 = j1 - 1
     wgt = np.clip((x - cen[j0]) / np.maximum(cen[j1] - cen[j0], 1e-9), 0.0, 1.0).astype(np.float32)
     out = np.empty_like(d, dtype=np.float32)
-    for r0 in range(0, n, 512):
-        g = gain[r0 : r0 + 512]
-        full = g[:, j0] * (1.0 - wgt) + g[:, j1] * wgt
-        out[r0 : r0 + 512] = d[r0 : r0 + 512] * full
+    omw = 1.0 - wgt
+
+    def apply(a: int, b: int) -> None:
+        for r0 in range(a, b, 512):
+            r1 = min(r0 + 512, b)
+            g = gain[r0:r1]
+            full = g[:, j0] * omw + g[:, j1] * wgt
+            out[r0:r1] = d[r0:r1] * full
+
+    _kernels.run_blocks(apply, _kernels.blocks(n, 1024))
     return replace(wf, data=out)
 
 
@@ -232,12 +243,12 @@ def egn(wf: P.Waterfall, window_pings: int = 301, range_smooth_m: float = 2.0, *
     d0 = np.where(ok, d, 0.0).astype(np.float32)
 
     def profile(w: int) -> np.ndarray:
-        den = uniform_filter1d(ok.astype(np.float32), size=w, axis=0, mode="nearest")
+        den = _kernels.uniform_filter1d_blocks(ok.astype(np.float32), w, 0)
 
         def running_mean(x: np.ndarray) -> np.ndarray:
             with np.errstate(invalid="ignore", divide="ignore"):
-                m = uniform_filter1d(x, size=w, axis=0, mode="nearest") / np.maximum(den, 1e-3)
-            return uniform_filter1d(m, size=k, axis=1, mode="nearest") if k > 1 else m
+                m = _kernels.uniform_filter1d_blocks(x, w, 0) / np.maximum(den, 1e-3)
+            return _kernels.uniform_filter1d_blocks(m, k, 1) if k > 1 else m
 
         mean = running_mean(d0)
         if robust:  # a second pass in which bright outliers (rocks, wrecks) are limited, so they do not darken their surroundings
@@ -271,6 +282,32 @@ def nanmedian0(a: np.ndarray) -> np.ndarray:
     return out
 
 
+def _interp_shared(x: np.ndarray, xp: np.ndarray, fp: np.ndarray) -> np.ndarray:
+    """``np.interp(x, xp, fp[i])`` for every row ``i`` of ``fp`` at once, for one ascending ``x`` and ``xp`` shared by all rows (the
+    same float64 operations as numpy's, in the same order, so the same numbers; ``fp`` must be finite).
+
+    Between two sample points ``xp[j]`` and ``xp[j+1]`` numpy takes ``slope * (x - xp[j]) + fp[j]``: the slopes are worked out once
+    for all the rows and repeated over the ``x`` that fall into each interval (no gather); the few ``x`` outside the sample points
+    or exactly on one get numpy's special cases afterwards."""
+    last = xp.size - 1
+    j = np.searchsorted(xp, x, side="right") - 1
+    jj = np.clip(j, 0, last - 1)
+    counts = np.bincount(jj, minlength=last)
+    slope = (fp[:, 1:] - fp[:, :-1]) / (xp[1:] - xp[:-1])
+    out = np.repeat(slope, counts, axis=1)  # one slope per x
+    out *= (x - xp[jj])[None, :]
+    out += np.repeat(fp[:, :-1], counts, axis=1)
+    below, above = x < xp[0], x > xp[-1]
+    on = ~(below | above) & ((j >= last) | (x == xp[np.clip(j, 0, last)]))  # on a sample point (and the last one): its own value
+    if below.any():
+        out[:, below] = fp[:, :1]
+    if above.any():
+        out[:, above] = fp[:, -1:]
+    if on.any():
+        out[:, on] = fp[:, np.minimum(j[on], last)]
+    return out
+
+
 def angle_flatten(wf: P.Waterfall, altitude, window_pings: int = 600, strength: float = 1.0, *,
                   ref_u: Tuple[float, float] = (3.0, 7.0), n_bins: int = 240, spacing: int = 0) -> P.Waterfall:
     """Local angle-varying gain: take the *shape* of the backscatter against incidence angle out of the picture, keep its level.
@@ -287,7 +324,9 @@ def angle_flatten(wf: P.Waterfall, altitude, window_pings: int = 600, strength: 
     reference band is untouched, so a darker or brighter seabed along the line stays darker or brighter; only the way the level
     changes from the nadir to the far range is made the same everywhere. ``strength`` 0..1 applies that fraction of the dB
     correction. Works on ground range (after slant-range correction) and on slant range.
-    """
+
+    The per-ping work is done on blocks of pings with array operations (and on several threads for a long line); every number is
+    the one the ping-by-ping version gave."""
     d = wf.data
     n, m = d.shape
     if n < 8 or strength <= 0:
@@ -298,37 +337,62 @@ def angle_flatten(wf: P.Waterfall, altitude, window_pings: int = 600, strength: 
         return wf
     alt[~good] = float(np.median(alt[good]))
     r = np.asarray(wf.range_m, float)
-    if wf.range_type == "slant":
-        x = np.sqrt(np.maximum(r[None, :] ** 2 - alt[:, None] ** 2, 0.0))  # per ping
-    else:
-        x = np.broadcast_to(r[None, :], (n, m))
-    u_lo, u_hi = 0.02, float(min(max(np.nanmax(x / alt[:, None]), 1.0), 20.0))
+    slant = wf.range_type == "slant"
+    r2 = r[None, :] ** 2
+
+    def x_rows(a: int, b: int) -> np.ndarray:  # ground range of the samples of rows a:b (float64)
+        if slant:
+            return np.sqrt(np.maximum(r2 - alt[a:b, None] ** 2, 0.0))
+        return np.broadcast_to(r[None, :], (b - a, m))
+
+    parts = P._row_parts(n, m, cap=2_000_000)
+    if slant:
+        top = max(float(np.nanmax(x_rows(a, b) / alt[a:b, None])) for a, b in parts)
+    else:  # the same maximum without the (n, m) quotient: division is monotone in both arguments
+        rmax = float(np.nanmax(r))
+        top = max(rmax / float(alt.min()), rmax / float(alt.max()))
+    u_lo, u_hi = 0.02, float(min(max(top, 1.0), 20.0))
     lg = np.linspace(np.log(u_lo), np.log(u_hi), n_bins + 1)
     uc = np.exp(0.5 * (lg[:-1] + lg[1:]))
     dl = lg[1] - lg[0]
     Dp = np.full((n, n_bins), np.nan, np.float32)
-    for p in range(n):
-        row = d[p]
-        ok = np.isfinite(row) & (row > 0)
+
+    def bin_rows(a: int, b: int) -> None:
+        blk = d[a:b]
+        ok = np.isfinite(blk) & (blk > 0)
         if not ok.any():
-            continue
-        u = x[p][ok] / alt[p]
-        k = np.floor((np.log(np.maximum(u, u_lo)) - lg[0]) / dl).astype(np.int64)
-        k = np.clip(k, 0, n_bins - 1)
-        db = 20.0 * np.log10(row[ok].astype(np.float64))
-        cnt = np.bincount(k, minlength=n_bins)
-        sm = np.bincount(k, weights=db, minlength=n_bins)
+            return
+        rows = b - a
+        cnt_row = ok.sum(axis=1)
+        u = (x_rows(a, b) / alt[a:b, None])[ok]  # the valid samples of the block, row by row, in column order
+        np.maximum(u, u_lo, out=u)  # (the steps below are done in place: the same operations, without a new array for each)
+        np.log(u, out=u)
+        u -= lg[0]
+        u /= dl
+        np.floor(u, out=u)
+        kk = u.astype(np.int64)
+        np.clip(kk, 0, n_bins - 1, out=kk)
+        db = np.log10(blk[ok], dtype=np.float64)
+        db *= 20.0
+        kk += np.repeat(np.arange(rows, dtype=np.int64) * n_bins, cnt_row)  # one flat index per (ping, angle bin)
+        cnt = np.bincount(kk, minlength=rows * n_bins)  # each (ping, bin) cell is summed in column order, as one ping at a time
+        sm = np.bincount(kk, weights=db, minlength=rows * n_bins)
         with np.errstate(invalid="ignore", divide="ignore"):
-            Dp[p] = np.where(cnt > 0, sm / np.maximum(cnt, 1), np.nan)
+            Dp[a:b] = np.where(cnt > 0, sm / np.maximum(cnt, 1), np.nan).reshape(rows, n_bins)
+
+    P._kernels.run_blocks(bin_rows, parts)
     W = int(max(5, min(window_pings, n)))
     step = spacing or max(1, W // 8)
     centres = np.unique(np.r_[np.arange(0, n, step), n - 1])
     Mg = np.full((centres.size, n_bins), np.nan)
-    import warnings as _w
 
-    for i, c in enumerate(centres):
-        lo, hi = max(0, c - W // 2), min(n, c + W // 2 + 1)
-        Mg[i] = nanmedian0(Dp[lo:hi])
+    def medians(i0: int, i1: int) -> None:
+        for i in range(i0, i1):
+            c = centres[i]
+            lo, hi = max(0, c - W // 2), min(n, c + W // 2 + 1)
+            Mg[i] = nanmedian0(Dp[lo:hi])
+
+    P._kernels.run_blocks(medians, P._kernels.blocks(centres.size, 16))
     kk = np.arange(n_bins)
     for i in range(Mg.shape[0]):  # fill gaps in u, then smooth in u
         f = np.isfinite(Mg[i])
@@ -357,15 +421,26 @@ def angle_flatten(wf: P.Waterfall, altitude, window_pings: int = 600, strength: 
     i1 = np.clip(i0 + 1, 0, centres.size - 1)
     fr = (pos - i0)[:, None]
     C = (1 - fr) * Cg[i0] + fr * Cg[i1]
-    out = d.copy()
+    out = np.empty(d.shape, np.float32)
     # the correction in dB is put on an 8 x finer angle grid once, and its gain factor (10 ** (-dB / 20)) is interpolated to the samples:
     # the same to a few thousandths of a dB as interpolating the dB itself, without a power on every sample
     uf = np.exp(np.linspace(np.log(uc[0]), np.log(uc[-1]), 8 * n_bins))
-    for p in range(n):
-        fac = 10.0 ** (-np.interp(uf, uc, C[p]) / 20.0)
-        out[p] = d[p] * np.interp(x[p] / alt[p], uf, fac).astype(np.float32)
+    shared = bool(np.isfinite(C).all() and np.isfinite(uc).all() and np.all(np.diff(uc) > 0) and np.all(np.diff(uf) > 0) and uc.size > 1)
+
+    def apply_rows(a: int, b: int) -> None:
+        if shared:
+            fac = _interp_shared(uf, uc, C[a:b])
+            np.negative(fac, out=fac)
+            fac /= 20.0
+            fac = np.power(10.0, fac, out=fac)
+        xb = None if not slant else x_rows(a, b)
+        for q in range(a, b):
+            f_p = fac[q - a] if shared else 10.0 ** (-np.interp(uf, uc, C[q]) / 20.0)
+            out[q] = d[q] * np.interp((xb[q - a] if slant else r) / alt[q], uf, f_p).astype(np.float32)
+
+    P._kernels.run_blocks(apply_rows, P._row_parts(n, 8 * n_bins, cap=2_000_000, min_rows=64))
     out[~np.isfinite(d)] = np.nan
-    return replace(wf, data=out.astype(np.float32))
+    return replace(wf, data=out)
 
 
 def agc(wf: P.Waterfall, window_m: float = 20.0, *, max_gain_db: float = 60.0, strength: float = 1.0) -> P.Waterfall:
@@ -376,8 +451,8 @@ def agc(wf: P.Waterfall, window_m: float = 20.0, *, max_gain_db: float = 60.0, s
     d = wf.data
     ok = np.isfinite(d)
     k = max(3, int(round(window_m / abs(wf.range_step))))
-    num = uniform_filter1d(np.where(ok, d, 0.0).astype(np.float32), size=k, axis=1, mode="nearest")
-    den = uniform_filter1d(ok.astype(np.float32), size=k, axis=1, mode="nearest")
+    num = _kernels.uniform_filter1d_blocks(np.where(ok, d, 0.0).astype(np.float32), k, 1)
+    den = _kernels.uniform_filter1d_blocks(ok.astype(np.float32), k, 1)
     with np.errstate(invalid="ignore", divide="ignore"):
         mean = num / np.maximum(den, 1e-3)
     gain = _cap_gain(1.0 / np.maximum(mean, 1e-9), max_gain_db)
@@ -412,25 +487,38 @@ def apply_nadir(port: P.Waterfall, stbd: P.Waterfall, alt_p: np.ndarray, alt_s: 
     width = np.full(n, spec.nadir_m) if spec.nadir_m > 0 else spec.nadir_pct / 100.0 * np.nan_to_num(alt, nan=0.0)
     dp, ds = port.data.copy(), stbd.data.copy()
     k_edge = 5
-    for i in range(n):
-        x = float(width[i])
-        if not x > 0:
-            continue
-        kx = int(min(np.ceil(x / step), dp.shape[1] - k_edge - 1))
-        if kx < 1:
-            continue
+    m = dp.shape[1]
+    with np.errstate(invalid="ignore"):
+        has = width > 0  # (a NaN width is skipped, as a width of 0)
+    kx = np.minimum(np.ceil(np.where(has, width, 1.0) / step), m - k_edge - 1).astype(np.int64)
+    all_rows = np.flatnonzero(has & (kx >= 1))  # the pings that have a strip, worked on in blocks with array operations
+    step_rows = max(1, int(2_000_000 // max(int(kx[all_rows].max()) if all_rows.size else 1, 1)))
+    for b0 in range(0, all_rows.size, step_rows):
+        rows = all_rows[b0 : b0 + step_rows]
+        kxr = kx[rows]
+        kmax = int(kxr.max())
+        inside = np.arange(kmax)[None, :] < kxr[:, None]  # the strip of each ping (columns 0 .. kx - 1)
+        blank = inside
         if spec.nadir_fill:
+            idx = kxr[:, None] + np.arange(k_edge)[None, :]
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", category=RuntimeWarning)
-                pe, se = np.nanmean(dp[i, kx : kx + k_edge]), np.nanmean(ds[i, kx : kx + k_edge])
-            if np.isfinite(pe) and np.isfinite(se):
-                t = 0.5 * (x - g[:kx]) / x  # 0 at the strip edge, 0.5 at nadir
-                t = np.clip(t, 0.0, 0.5)
-                dp[i, :kx] = pe + (se - pe) * t
-                ds[i, :kx] = se + (pe - se) * t
-                continue
-        dp[i, :kx] = np.nan
-        ds[i, :kx] = np.nan
+                pe, se = np.nanmean(dp[rows[:, None], idx], axis=1), np.nanmean(ds[rows[:, None], idx], axis=1)
+            good = np.isfinite(pe) & np.isfinite(se)
+            if good.any():
+                x = width[rows][:, None]
+                t = np.clip(0.5 * (x - g[None, :kmax]) / x, 0.0, 0.5)  # 0 at the strip edge, 0.5 at nadir
+                pe_, se_ = pe[:, None], se[:, None]
+                fill_p = pe_ + (se_ - pe_) * t
+                fill_s = se_ + (pe_ - se_) * t
+                put = inside & good[:, None]
+                sub_p, sub_s = dp[rows, :kmax], ds[rows, :kmax]
+                sub_p[put], sub_s[put] = fill_p[put], fill_s[put]
+                dp[rows, :kmax], ds[rows, :kmax] = sub_p, sub_s
+                blank = inside & ~good[:, None]
+        sub_p, sub_s = dp[rows, :kmax], ds[rows, :kmax]
+        sub_p[blank], sub_s[blank] = np.nan, np.nan
+        dp[rows, :kmax], ds[rows, :kmax] = sub_p, sub_s
     return replace(port, data=dp.astype(np.float32)), replace(stbd, data=ds.astype(np.float32))
 
 
@@ -481,7 +569,8 @@ def condition(port: P.Waterfall, stbd: P.Waterfall, spec: ConditionSpec, *, freq
         # both sides share one ground-range grid even when their bottom tracks differ
         h_ref = float(min(np.nanmedian(alt_p), np.nanmedian(alt_s))) if np.isfinite(alt_p).any() and np.isfinite(alt_s).any() else None
         with profiling.stage("  gain: slant to ground"):
-            port, stbd = both_sides(lambda w, a: P.slant_to_ground(w, a, h_ref=h_ref), port, stbd, args=(alt_p, alt_s))
+            # one side after the other: np.interp keeps the GIL, so two threads only wait for each other (measured: slower)
+            port, stbd = P.slant_to_ground(port, alt_p, h_ref=h_ref), P.slant_to_ground(stbd, alt_s, h_ref=h_ref)
         alt = alt_p if alt_p is alt_s else 0.5 * (alt_p + alt_s)
         if bin_m and bin_m > 0 and port.range_step > 0:
             fb = int(max(1, round(float(bin_m) / port.range_step)))
