@@ -70,6 +70,8 @@ def _nan(v: Optional[float]) -> float:
 
 
 def _resample(p: Ping, r0: float, step: float, n_bins: int) -> np.ndarray:
+    if p.n_samples == 0:  # a ping that carries a header and no samples is a blank row, whatever its range step says
+        return np.full(n_bins, np.nan, np.float32)
     rel = (p.range_start_m - r0) / step
     ratio = p.range_step_m / step
     if abs(ratio - 1.0) < 1e-5 and abs(rel - round(rel)) < 1e-3 and rel > -1e-3:
@@ -473,7 +475,12 @@ def slant_to_ground(wf: Waterfall, altitude: np.ndarray, *, step_m: Optional[flo
     r = wf.range_m
     step = step_m or wf.range_step
     if h_ref is None:  # the median altitude sets the extent of the ground-range grid (port and starboard may share one)
-        h_ref = float(np.nanmedian(altitude))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=RuntimeWarning)
+            h_ref = float(np.nanmedian(altitude))
+        if not np.isfinite(h_ref):
+            raise ValueError("no sonar altitude for this line: the seabed could not be picked and the file has no usable altitude; "
+                             "give one with --bottom header (if the file has an altitude) or --bottom-fixed METRES")
     g_max = float(np.sqrt(max(r[-1] ** 2 - h_ref**2, 0.0)))
     g = np.arange(0.0, g_max + step * 0.5, step)
     out = np.full((wf.n_pings, g.size), np.nan, np.float32)

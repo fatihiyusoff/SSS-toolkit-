@@ -66,20 +66,19 @@ def test_batch_keeps_going_when_a_line_has_an_error(tmp_path, scene):
 # ---------------------------------------------------------------------------------------------------------------
 # confirmed defects
 # ---------------------------------------------------------------------------------------------------------------
-@pytest.mark.xfail(strict=True, reason="_cmd_mosaic_batch (in-process path, --jobs 1 / --workers 1 / one core) only catches ValueError, "
-                                       "FileNotFoundError and OSError; the SystemExit the CLI helpers raise for one bad line "
-                                       "(e.g. --heading nmea on an XTF) ends the whole batch. The process-pool path loses the summary too")
-def test_batch_one_line_ending_in_system_exit_does_not_stop_the_rest(tmp_path, scene):
+@pytest.mark.parametrize("jobs", ["1", "2"])
+def test_batch_one_line_ending_in_system_exit_does_not_stop_the_rest(tmp_path, scene, jobs, capsys):
     xtf, jsf_ok = tmp_path / "a_first.xtf", tmp_path / "b_second.jsf"
     synth.write_xtf(xtf, scene)
     _jsf_with_rmc(jsf_ok, scene)
-    rc = cli.main(["mosaic", str(xtf), str(jsf_ok), "--jobs", "1", "--heading", "nmea", *COMMON])
+    rc = cli.main(["--workers", "2", "mosaic", str(xtf), str(jsf_ok), "--jobs", jobs, "--heading", "nmea", *COMMON])
     assert rc == 2
     assert (tmp_path / "b_second.mosaic.tif").exists()
+    assert "1 of 2 lines failed: a_first.xtf" in capsys.readouterr().out
 
 
-@pytest.mark.xfail(strict=True, reason="mosaic._accumulate counts samples per cell in uint16; a fish that sits still for ~45 000 pings "
-                                       "wraps the count and the cell value (sum / count) is wrong")
+@pytest.mark.xfail(strict=True, reason="KNOWN LIMIT, not fixed: mosaic._accumulate (and the Numba kernel, which wraps at 65535 on purpose) count samples per cell in uint16 to save memory; a fish that sits still for ~45 000 pings "
+                                       "wraps the count and the cell value (sum / count) is wrong. Needs the kernel changed and tested compiled on the user's PC")
 def test_many_pings_in_one_place_do_not_overflow_the_cell_count():
     n = 45000
     g = np.arange(0.0, 3.0, 0.1)

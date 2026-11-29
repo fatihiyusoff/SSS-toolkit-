@@ -118,7 +118,10 @@ def iter_messages(source: Source, types: Optional[Iterable[int]] = None, *, subs
                 if len(body) < head_bytes:
                     log.warning("JSF: truncated message (type %d) at byte %d", mtype, pos)
                     return
-                f.seek(size - head_bytes, 1)
+                f.seek(size - head_bytes - 1, 1)
+                if len(f.read(1)) < 1:  # the file ends inside the samples: treat the message as truncated, as the full read does
+                    log.warning("JSF: truncated message (type %d) at byte %d", mtype, pos)
+                    return
                 yield MessageHeader(pos, ver, sess, mtype, cmd, sub, chan, seq, size), body
                 continue
             body = f.read(size)

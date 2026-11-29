@@ -363,6 +363,10 @@ def detect_reversed_sides(pings: Iterable[Ping], min_pings: int = 3) -> dict:
         s = _orientation_score(p)
         if s is not None:
             scores.setdefault((p.stream, p.side), []).append(s)
+    return _decide_reversed(scores, min_pings)
+
+
+def _decide_reversed(scores: dict, min_pings: int = 3) -> dict:
     return {k: float(np.median(v)) > 0.0 for k, v in scores.items() if len(v) >= min_pings}
 
 
@@ -387,13 +391,29 @@ def read_pings(
         if reversed_sides is not None:
             forced = set(reversed_sides)
         else:
-            probe: List[Ping] = []
+            # look at the first 120 channel-pings; when a side has no usable ping there yet (the header altitude is 0 at the start of a
+            # line, say) keep looking, 120 more at a time, until every side seen is decided or about 6000 channel-pings have been probed
+            scores: dict = {}
+            groups: set = set()
+            n_probe, next_check = 0, 120
+            decided = {}
             for offset, htype, pkt in iter_packets(f, fh.data_offset):
-                if htype == HT_SONAR:
-                    probe.extend(_parse_sonar_packet(offset, pkt, fh, signed, apply_weight))
-                    if len(probe) >= 120:
+                if htype != HT_SONAR:
+                    continue
+                for pg in _parse_sonar_packet(offset, pkt, fh, signed, apply_weight):
+                    n_probe += 1
+                    if pg.side in ("port", "stbd"):
+                        groups.add((pg.stream, pg.side))
+                    sc = _orientation_score(pg)
+                    if sc is not None:
+                        scores.setdefault((pg.stream, pg.side), []).append(sc)
+                if n_probe >= next_check:
+                    decided = _decide_reversed(scores)
+                    if groups <= set(decided) or n_probe >= 6000:
                         break
-            decided = detect_reversed_sides(probe)
+                    next_check = n_probe + 120
+            else:
+                decided = _decide_reversed(scores)
             log.info("XTF orientation (stream, side) -> reversed: %s", decided)
         n = 0
         for offset, htype, pkt in iter_packets(f, fh.data_offset):

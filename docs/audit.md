@@ -6,6 +6,11 @@ Everything under "risks" is not pinned by a test; the last column says how to co
 
 ## Confirmed defects
 
+**Status:** all but the last row are fixed (their tests no longer carry `xfail`). The damaged-sidecar fix keeps a copy as
+`<sidecar>.damaged-<date time>` before the file is replaced (`sidescan/safefile.py`); a worker process that dies in a batch
+(out of memory) is now reported with a hint to lower `--jobs`; that last path is not tested. The `uint16` cell count is a known
+limit that stays: the Numba kernel wraps it on purpose, and changing it has to be tested compiled on the user's PC.
+
 | Where | What happens | Test |
 |---|---|---|
 | `jsf.iter_messages` (`head_bytes` path), used by `streaming.open_source` | A recording that stops inside the samples of its last sonar message (power cut, disk full, copy in progress): the header pass counts that ping, the data pass drops it, and the default `mosaic` / `merge` / GUI load stops with "the file changed between the two reading passes". `--load-all` works. | `test_truncated_last_sonar_message_streams_like_it_reads` |

@@ -25,6 +25,7 @@ import numpy as np
 from scipy.ndimage import median_filter, uniform_filter1d
 
 from . import processing as P
+from . import safefile
 
 SIDES = ("port", "stbd")
 SIDE_LABELS = {"port": "Port", "stbd": "Starboard"}
@@ -454,6 +455,14 @@ def _write_all(path: str, allv: dict) -> str:
             os.remove(f)
         return f
     allv["version"] = SIDECAR_VERSION
+    if os.path.exists(f):  # an existing sidecar that cannot be read is about to be replaced: keep a copy of it
+        try:
+            with open(f) as fh:
+                ok = isinstance(json.load(fh), dict)
+        except (OSError, ValueError):
+            ok = False
+        if not ok:
+            safefile.keep_copy(f)
     tmp = f + ".tmp"
     with open(tmp, "w") as fh:
         json.dump(allv, fh, indent=None, separators=(",", ":"))

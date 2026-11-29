@@ -719,6 +719,8 @@ def _batch_worker(args, path: str, prefix: str, tile_workers: int, engine: str):
         return path, rc, buf.getvalue(), ""
     except (ValueError, FileNotFoundError, OSError) as e:
         return path, 2, buf.getvalue(), str(e)
+    except SystemExit as e:  # the option helpers end a line with SystemExit("error: ..."); that must not end the batch
+        return path, 2, buf.getvalue(), str(e.code if e.code not in (None, 0) else "stopped")
     except Exception:  # a bug in one line must not hide the other lines' results
         return path, 2, buf.getvalue(), traceback.format_exc(limit=3)
 
@@ -754,6 +756,10 @@ def _cmd_mosaic_batch(args, files: List[str]) -> int:
             except (ValueError, FileNotFoundError, OSError) as e:
                 print(f"error: {e}")
                 results.append((f, 2, str(e)))
+            except SystemExit as e:  # one line's bad option must not stop the next lines
+                msg = str(e.code if e.code not in (None, 0) else "stopped")
+                print(msg if msg.startswith("error") else f"error: {msg}")
+                results.append((f, 2, msg))
     else:
         import multiprocessing as mp
         from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -761,8 +767,14 @@ def _cmd_mosaic_batch(args, files: List[str]) -> int:
         with ProcessPoolExecutor(max_workers=jobs, mp_context=mp.get_context("spawn")) as ex:  # spawn: the same on Windows and elsewhere
             futs = [ex.submit(_batch_worker, args, f, pre, tile_workers, kernels._engine) for f, pre in plans]
             done = 0
+            by_future = {fu: f for fu, (f, _pre) in zip(futs, plans)}
             for fu in as_completed(futs):
-                f, rc, text, err = fu.result()
+                try:
+                    f, rc, text, err = fu.result()
+                except Exception as e:  # a worker process that died (out of memory, killed) breaks the pool: report it, do not crash
+                    f, rc, text = by_future[fu], 2, ""
+                    err = (f"the worker process stopped ({type(e).__name__}); probably out of memory: try a lower --jobs "
+                           "(--jobs 1 runs the lines one after the other)")
                 done += 1
                 print(f"\n== {os.path.basename(f)}  ({done}/{len(files)} done)")
                 if text.strip():

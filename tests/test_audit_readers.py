@@ -97,8 +97,6 @@ def test_ping_time_survives_midnight(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------------------------------------------
 # confirmed defects
 # ---------------------------------------------------------------------------------------------------------------
-@pytest.mark.xfail(strict=True, reason="jsf.iter_messages(head_bytes=...) seeks past the end of a truncated final sonar message "
-                                       "without noticing, so the header pass counts a ping that the data pass drops")
 def test_truncated_last_sonar_message_streams_like_it_reads(small_jsf, tmp_path):
     """An interrupted recording (power cut, disk full, copy in progress) ends inside the samples of the last ping. The default
     two-pass path then stops with "the file changed between the two reading passes"; ``--load-all`` works."""
@@ -133,8 +131,6 @@ def test_xtf_port_orientation_is_found_when_altitude_is_there(tmp_path):
     assert all(np.allclose(x.samples, sc["port_ref"][i]) for i, x in enumerate(port))
 
 
-@pytest.mark.xfail(strict=True, reason="xtf.read_pings decides the stored order from the first 120 channel-pings only; if the header "
-                                       "altitude is 0 there, nothing is decided and the whole file keeps the mirrored port side")
 def test_xtf_port_orientation_when_altitude_starts_late(tmp_path):
     p, sc = _xtf_with_port_reversed(tmp_path, 100, 65)
     port = [x for x in sidescan.read_pings(p) if x.side == "port"]
@@ -163,16 +159,12 @@ def test_empty_ping_with_the_normal_header_is_a_blank_row(tmp_path, small_scene)
     assert port.data.shape[0] == 30 and np.isnan(port.data[5]).all()
 
 
-@pytest.mark.xfail(strict=True, reason="processing._resample calls np.interp with an empty ping on its slow path (range step differs "
-                                       "from the grid) and the ValueError aborts the whole line")
 def test_empty_ping_with_a_zero_sample_interval_does_not_abort_the_line(tmp_path, small_scene):
     p = _jsf_with_empty_ping(tmp_path, small_scene, zero_interval=True)
     port, _stbd = P.build_waterfalls(list(sidescan.read_pings(p)))
     assert port.data.shape[0] == 30 and np.isnan(port.data[5]).all()
 
 
-@pytest.mark.xfail(strict=True, reason="a line without a bottom pick fails inside slant_to_ground with 'arange: cannot compute length' "
-                                       "(also when the header altitude is there); the message does not say what to do")
 def test_no_bottom_gives_a_message_about_the_bottom(tmp_path, small_scene, capsys):
     raw = synth.write_jsf(tmp_path / "nb.jsf", small_scene, extras=False)
     rng = np.random.default_rng(3)

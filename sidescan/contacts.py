@@ -17,6 +17,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from . import safefile
 from . import streamnames as SN
 
 SIDECAR_SUFFIX = ".contacts.json"
@@ -122,21 +123,41 @@ class ContactSet:
         self.path = os.path.abspath(line_path)
         self.contacts: List[Contact] = []
         self.dirty = False
+        self.damaged = False  # the sidecar existed but could not be read completely (a copy is kept before it is replaced)
+        self.skipped = 0  # contacts of a readable sidecar that were left out because they are malformed
 
     @classmethod
     def load(cls, line_path: str) -> "ContactSet":
+        """The contacts of a line. A contact that cannot be read is skipped (``skipped`` counts them) instead of hiding the others; a
+        sidecar that cannot be read at all gives no contacts and ``damaged`` is True. In both cases the next :meth:`save` first keeps a
+        copy of the old file (``<sidecar>.damaged-<date time>``), so nothing is lost for good."""
         cs = cls(line_path)
         try:
             with open(sidecar_path(cs.path)) as fh:
                 data = json.load(fh)
-            cs.contacts = [Contact.from_dict(d, cs.path) for d in data.get("contacts", [])]
-        except (OSError, ValueError, TypeError, KeyError):
-            cs.contacts = []
+            items = data.get("contacts", [])
+        except FileNotFoundError:
+            return cs
+        except (OSError, ValueError, AttributeError, UnicodeDecodeError):
+            cs.damaged = True
+            return cs
+        if not isinstance(items, list):
+            cs.damaged = True
+            return cs
+        for d in items:
+            try:
+                cs.contacts.append(Contact.from_dict(d, cs.path))
+            except (TypeError, KeyError, ValueError, AttributeError):
+                cs.skipped += 1
+        cs.damaged = cs.skipped > 0
         return cs
 
     def save(self) -> Optional[str]:
         """Write the sidecar (removed when there is no contact left). Returns its path, or None."""
         sp = sidecar_path(self.path)
+        if self.damaged:
+            safefile.keep_copy(sp)
+            self.damaged = False
         if not self.contacts:
             if os.path.exists(sp):
                 os.remove(sp)
@@ -408,9 +429,12 @@ def to_geojson(contacts: Sequence[Contact], path: str, columns: Optional[Sequenc
     for c in contacts:
         props = {field_title(k): v for k, v in zip(cols, _row(c, cols, d)) if k not in ("lat", "lon", "easting", "northing")}  # the geometry has them
         props.update({field_title(k): round(v, d) for k, v in (("length_m", c.length_m), ("width_m", c.width_m), ("height_m", c.height_m), ("shadow_m", c.shadow_m)) if v is not None})
-        feats.append({"type": "Feature", "geometry": {"type": "Point", "coordinates": [c.lon, c.lat]}, "properties": props})
+        props = {k: (None if isinstance(v, float) and not np.isfinite(v) else v) for k, v in props.items()}  # NaN is not valid JSON
+        located = np.isfinite(c.lon) and np.isfinite(c.lat)
+        geom = {"type": "Point", "coordinates": [c.lon, c.lat]} if located else None  # RFC 7946: an unlocated feature has a null geometry
+        feats.append({"type": "Feature", "geometry": geom, "properties": props})
     with open(path, "w", encoding="utf-8") as fh:
-        json.dump({"type": "FeatureCollection", "features": feats}, fh, indent=1, ensure_ascii=False)
+        json.dump({"type": "FeatureCollection", "features": feats}, fh, indent=1, ensure_ascii=False, allow_nan=False)
     return path
 
 

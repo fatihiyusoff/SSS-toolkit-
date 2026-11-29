@@ -35,8 +35,6 @@ def test_contacts_sidecar_is_ascii_json(tmp_path):
     (tmp_path / "L 1.jsf.contacts.json").read_bytes().decode("ascii")
 
 
-@pytest.mark.xfail(strict=True, reason="ContactSet.load turns any TypeError / KeyError (one contact without a field) into 'no contacts': "
-                                       "the good ones are dropped too, and the next save writes the empty-plus-one list over the file")
 def test_one_malformed_contact_does_not_hide_the_others(tmp_path):
     line = _book_with_three(tmp_path)
     sp = tmp_path / "L 1.jsf.contacts.json"
@@ -46,8 +44,6 @@ def test_one_malformed_contact_does_not_hide_the_others(tmp_path):
     assert len(C.ContactBook().line(str(line)).contacts) == 2
 
 
-@pytest.mark.xfail(strict=True, reason="a damaged contacts sidecar loads as 'no contacts' without a word; adding one contact then "
-                                       "overwrites the damaged file (no backup) and C001 is issued again")
 def test_damaged_sidecar_is_not_silently_overwritten(tmp_path):
     line = _book_with_three(tmp_path)
     sp = tmp_path / "L 1.jsf.contacts.json"
@@ -61,7 +57,6 @@ def test_damaged_sidecar_is_not_silently_overwritten(tmp_path):
     assert kept and (tmp_path / kept[0]).read_text() == text[: len(text) // 2]
 
 
-@pytest.mark.xfail(strict=True, reason="to_geojson writes NaN (not valid JSON) for a contact whose position is NaN; strict readers refuse the file")
 def test_geojson_with_a_nan_position_is_valid_json(tmp_path):
     line = tmp_path / "L.jsf"
     line.write_bytes(b"x")
