@@ -522,6 +522,20 @@ python -m sidescan merge L150.jsf L300.jsf R300.jsf -o out/b4 --stream sub21 --p
 The merge only blends what the navigation gives it: if the same feature is at two positions on two lines, the merged picture
 shows it at both (feathered) or at the nearer line's position (sharp). Fix that with the nav editor first, then merge.
 
+**Several lines at once (`mosaic` with more than one file)**: `mosaic` also takes a list of lines (or a wildcard such as `"D:\lines\*.jsf"`;
+the program expands it itself, because the Windows command prompt does not) and makes one mosaic per line, the same files as running
+them one by one. Each line runs in its own process, several at the same time, so the Python parts that do not use all the cores on a
+single line (reading, gain, navigation) overlap too. `-o` is then the output folder (default: next to each file; two lines with the
+same name going to one folder are refused before anything runs). `--workers` is the whole CPU budget and `--jobs N` how many lines
+share it: the default is half the budget, at most 4, so `--workers auto` on 12 cores runs 4 lines with 3 tile threads each; `--jobs 1`
+runs the lines one after the other (and is the way to get a `--profile` of every line: the table of a parallel run only times the
+whole batch). One line that fails is reported at the end and does not stop the others. Every line in a batch needs its own memory, so
+if the PC starts swapping, lower `--jobs`. Not yet timed on real lines.
+
+```
+python -m sidescan --workers auto --engine numba mosaic "C:\SSS Kits\data\*.jsf" -o out --stream HF --pixel 0.1 --fast-gain
+```
+
 **Big blocks (`--tiled`)**: the old merge keeps every line, its weights and the result as whole pictures in memory and refuses a
 block over 300 million pixels (about 75 km² at 0.5 m, less for diagonal lines, because the box around a diagonal line is mostly empty).
 `--tiled yes` builds each line tile by tile (only tiles that hold data), works out the weights, the gain matching and the blending one

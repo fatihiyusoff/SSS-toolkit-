@@ -643,7 +643,8 @@ def _load_conditioned(args, path: str, bin_m=None):
         return condition(port, stbd, _condition_spec(args, default_egn=1500, path=path, wf=port), freq_hz=_stream_freq(pings, port.stream), ground=True, bin_m=bin_m)
 
 
-def cmd_mosaic(args) -> int:
+def _mosaic_one(args) -> int:
+    """The mosaic of the one line ``args.file``, written to ``args.output`` (a prefix) or next to the file."""
     port, stbd, alt = _load_conditioned(args, args.file, bin_m=(args.pixel / 1.5 if getattr(args, "fast_gain", False) else None))
     print(f"stream {SN.display(port.stream)}: {port.n_pings} pings; altitude median {np.nanmedian(alt):.1f} m")
     with profiling.stage("navigation track"):
@@ -663,6 +664,126 @@ def cmd_mosaic(args) -> int:
           + (", built and written tile by tile" if tiled else ""))
     print("wrote " + ", ".join(outs))
     return 0
+
+
+def _expand_files(patterns: List[str]) -> List[str]:
+    """The line files named on the command line: wildcards (``*.jsf``; Windows does not expand them for us) become the matching files, in
+    name order; repeated files are used once; a name that is not a file is an error before any work starts."""
+    import glob
+
+    out: List[str] = []
+    for pat in patterns:
+        hits = sorted(glob.glob(pat)) if any(c in pat for c in "*?[") else [pat]
+        if not hits:
+            raise FileNotFoundError(f"no file matches {pat!r}")
+        for h in hits:
+            if not os.path.isfile(h):
+                raise FileNotFoundError(f"not a file: {h}")
+            if h not in out:
+                out.append(h)
+    return out
+
+
+def _batch_prefix(args, path: str, out_dir: Optional[str]) -> str:
+    """Output prefix of one line of a batch: ``<out_dir>/<name>[.<stream>].mosaic``, or next to the file when no folder is given."""
+    base = os.path.splitext(os.path.basename(path))[0] + (f".{args.stream}" if args.stream else "") + ".mosaic"
+    return os.path.join(out_dir, base) if out_dir else os.path.splitext(path)[0] + (f".{args.stream}" if args.stream else "") + ".mosaic"
+
+
+def _plan_jobs(args, n_lines: int) -> "tuple[int, int]":
+    """``(lines at the same time, tile threads per line)`` for a batch. ``--workers`` is the whole CPU budget (default: all cores, at most 16,
+    for a batch); ``--jobs`` is how many lines run at once (default auto: half the budget, at most 4, at most the number of lines)."""
+    budget = mosaic_mod._workers if args.workers else min(16, os.cpu_count() or 1)
+    jobs = getattr(args, "jobs", None)
+    if jobs in (None, "auto"):
+        jobs = min(n_lines, 4, max(1, budget // 2))
+    else:
+        jobs = max(1, min(int(jobs), n_lines))
+    return jobs, max(1, budget // jobs)
+
+
+def _batch_worker(args, path: str, prefix: str, tile_workers: int, engine: str):
+    """One line in its own process: its text output is captured and returned, an error is returned, not raised."""
+    import contextlib
+    import io
+    import traceback
+
+    buf = io.StringIO()
+    try:
+        mosaic_mod.set_workers(tile_workers)
+        kernels.set_engine(engine)
+        a = _copy_args(args)
+        a.file, a.output = path, prefix
+        with contextlib.redirect_stdout(buf):
+            rc = _mosaic_one(a)
+        return path, rc, buf.getvalue(), ""
+    except (ValueError, FileNotFoundError, OSError) as e:
+        return path, 2, buf.getvalue(), str(e)
+    except Exception:  # a bug in one line must not hide the other lines' results
+        return path, 2, buf.getvalue(), traceback.format_exc(limit=3)
+
+
+def _copy_args(args):
+    import copy
+
+    return copy.copy(args)
+
+
+def _cmd_mosaic_batch(args, files: List[str]) -> int:
+    """Several lines, one mosaic each (identical to running them one by one), several lines at the same time in separate processes."""
+    out_dir = args.output
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    plans = [(f, _batch_prefix(args, f, out_dir)) for f in files]
+    seen: dict = {}
+    for f, pre in plans:
+        if pre in seen:
+            raise ValueError(f"{seen[pre]} and {f} would both write {pre}.*; give them different folders or run them separately")
+        seen[pre] = f
+    jobs, tile_workers = _plan_jobs(args, len(files))
+    print(f"{len(files)} lines, {jobs} at the same time, {tile_workers} tile thread(s) each")
+    results = []
+    if jobs == 1:  # one after the other in this process: also the way to get a profile of the stages of every line
+        for f, pre in plans:
+            print(f"\n== {os.path.basename(f)}")
+            a = _copy_args(args)
+            a.file, a.output = f, pre
+            try:
+                rc = _mosaic_one(a)
+                results.append((f, rc, ""))
+            except (ValueError, FileNotFoundError, OSError) as e:
+                print(f"error: {e}")
+                results.append((f, 2, str(e)))
+    else:
+        import multiprocessing as mp
+        from concurrent.futures import ProcessPoolExecutor, as_completed
+
+        with ProcessPoolExecutor(max_workers=jobs, mp_context=mp.get_context("spawn")) as ex:  # spawn: the same on Windows and elsewhere
+            futs = [ex.submit(_batch_worker, args, f, pre, tile_workers, kernels._engine) for f, pre in plans]
+            done = 0
+            for fu in as_completed(futs):
+                f, rc, text, err = fu.result()
+                done += 1
+                print(f"\n== {os.path.basename(f)}  ({done}/{len(files)} done)")
+                if text.strip():
+                    print(text.rstrip())
+                if err:
+                    print(f"error: {err}")
+                results.append((f, rc, err))
+    bad = [f for f, rc, _ in results if rc]
+    if bad:
+        print(f"\n{len(bad)} of {len(files)} lines failed: " + ", ".join(os.path.basename(f) for f in bad))
+        return 2
+    print(f"\nall {len(files)} lines done")
+    return 0
+
+
+def cmd_mosaic(args) -> int:
+    files = _expand_files(args.files)
+    if len(files) == 1:
+        args.file = files[0]
+        return _mosaic_one(args)
+    return _cmd_mosaic_batch(args, files)
 
 
 def _merge_source(args, path: str, tiled: bool = False):
@@ -939,9 +1060,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     _add_gain_args(p)
     p.set_defaults(func=cmd_waterfall)
 
-    p = sub.add_parser("mosaic", help="geo-referenced single-line mosaic (UTM GeoTIFF)")
-    p.add_argument("file")
-    p.add_argument("-o", "--output", help="output prefix (default: <file>.mosaic)")
+    p = sub.add_parser("mosaic", help="geo-referenced single-line mosaic (UTM GeoTIFF); give several lines for one mosaic each, run in parallel")
+    p.add_argument("files", nargs="+", metavar="file",
+                   help="the line file; or several files (wildcards such as *.jsf work on Windows too): one mosaic per line, several at the same time")
+    p.add_argument("-o", "--output", help="output prefix (default: <file>.mosaic); with several lines: the output FOLDER (default: next to each file)")
+    p.add_argument("--jobs", default=None, metavar="N",
+                   help="several lines: how many run at the same time, each in its own process (default auto = half of --workers, at most 4; "
+                        "1 = one after the other). --workers is then the whole CPU budget, shared by the lines. More lines at once need more memory")
     p.add_argument("--stream", help="LF / HF (JSF sub20 / sub21), or a stream name such as f125 / f410 (XTF); default: most pings")
     p.add_argument("--pixel", type=float, default=0.1, help="pixel size in metres (default 0.1)")
     p.add_argument("--fast-gain", action="store_true",
