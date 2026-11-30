@@ -739,11 +739,17 @@ python -m sidescan --engine numpy --profile mosaic LINE.jsf --stream HF --pixel 
 
 `--engine auto` uses numba when it is installed and numpy otherwise (also `SIDESCAN_ENGINE=numba` in the environment). The loop is
 written to give **the same numbers** as the NumPy code: the tests run it as plain Python and compare the float32 grid bit for bit
-(whole grid and a pruned tile window). What has **not** been tested is numba itself (it was not installed where this was written):
-that it compiles on your numba version, how much faster it is, and that the compiled result equals the NumPy one. So the first time,
-run both commands above and compare the two `.tif` files (`fc /b with_numba.tif with_numpy.tif` in Windows cmd, or a file hash);
-if the compiled loop fails to compile, the build warns once and carries on with NumPy. The first call of a compiled run pays a compile
-time (cached in `__pycache__` afterwards), so compare the `build mosaic` line of the second run.
+(whole grid and a pruned tile window); the first time, run both commands above and compare the two `.tif` files (`fc /b` in Windows cmd,
+or a file hash). If the compiled loop fails to compile, the build warns once and carries on with NumPy. The first call of a compiled run
+pays a compile time (cached in `__pycache__` afterwards), so compare the `build mosaic` line of the second run.
+
+**Measured on one real line** (2.1 GB JSF, 12-core Windows PC, Numba 0.68.1, default options): 149.2 s with the NumPy engine and one tile
+at a time, 128.6 s with `--workers 4` (GeoTIFF byte-identical, same peak memory of 6.7 GB), 96.6 s with `--workers 4 --engine numba`
+(build mosaic 44.9 s to 20.6 s). That first numba run used the compiled navigation smoother too, and its mosaic was **not** byte-identical:
+18 of 2.6 billion pixels differed (9 pairs of neighbours, at most 22 grey levels). The compiled smoother agrees with the NumPy one to
+rounding, not bit for bit, and a track that differs in its last digits moves a few samples into the next pixel. So `--engine numba` now
+leaves the smoother in NumPy (it saved about 4 s) and `--nav-numba` turns it on. Whether the mosaic is then byte-identical on that line
+has still to be checked on the PC: compare with `fc /b` or with a pixel comparison.
 
 ## Several tiles at once (`--workers`)
 
@@ -795,7 +801,7 @@ file's name, so existing projects and contacts are unchanged. Streams of other n
   only the small decimated result is kept. The result is identical to the older whole-array path (checked on L300 and in tests; the file changing
   between the two passes is detected and reported). Measured on the 499 MB L300 line (2-core sandbox, so absolute times differ on your PC): the
   peak memory of processing the line for the map went from about 2.1 GB to about 0.5 GB; the price is two more sweeps for the bottom pick
-  (about 1 s per 500 MB). Opening a waterfall window still peaks at about 2-3 GB, because it keeps full-resolution arrays.
+  (on one real 2.1 GB line on a 12-core PC these sweeps were about 30 s of the 45 s of gain conditioning, before the second speed pass in `docs/speed2.md`; the old figure of about 1 s per 500 MB was wrong). Opening a waterfall window still peaks at about 2-3 GB, because it keeps full-resolution arrays.
 * **Writing.** `mosaic` builds the picture and writes the GeoTIFF one 512 x 512 tile at a time when the line's box is over about 50 million pixels
   (`--tiled auto`, the default; `--tiled yes` / `no` forces it). The colour range is worked out over the tiles (the same cells as the dense
   mosaic), every tile is rendered by the same rule as the dense export (all bit depths, palette, background, transparent, crop) and compressed

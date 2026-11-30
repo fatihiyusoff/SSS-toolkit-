@@ -1095,6 +1095,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--engine", choices=("numpy", "numba", "auto"), default=None,
                     help="mosaic inner loop: numpy (default), numba (compiled; needs the numba package) or auto (numba if installed). "
                          "The result is the same; before the compiled loop is trusted, compare the GeoTIFF with the numpy one")
+    ap.add_argument("--nav-numba", action="store_true",
+                    help="with --engine numba/auto: also run the navigation smoother compiled (saves a few seconds, but the track then differs from the "
+                         "NumPy one in its last digits and a few pixels of the mosaic can change). Off by default, so that numba gives the same mosaic")
     ap.add_argument("--workers", default=None, metavar="N",
                     help="build this many mosaic tiles at the same time (a number, or auto = the CPU cores; default 1). The result is the "
                          "same; it only helps for long lines, which are built tile by tile")
@@ -1326,6 +1329,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
+    if args.nav_numba:
+        kernels.set_nav_numba(True)
     if args.engine:
         try:
             kernels.set_engine(args.engine)

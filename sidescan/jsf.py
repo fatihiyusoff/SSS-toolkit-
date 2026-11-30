@@ -16,7 +16,9 @@ Notes on interpretation:
 from __future__ import annotations
 
 import calendar
+import itertools
 import logging
+import os
 import struct
 from dataclasses import dataclass
 from typing import BinaryIO, Iterable, Iterator, Optional, Tuple, Union
@@ -307,6 +309,9 @@ def read_pings(
     else:
         wanted = set(subsystems)
         side_map = _make_side_map(wanted | set(SIDESCAN_SUBSYSTEMS))
+    if headers_only and max_pings is None and plain_file(source) is not None:
+        yield from heads_from_scan(scan_sonar(source, wanted), side_map)
+        return
     n = 0
     for hdr, body in iter_messages(source, types=(MSG_SONAR,), subsystems=wanted, head_bytes=_SONAR_HDR_LEN if headers_only else None):
         if hdr.msg_type != MSG_SONAR:
@@ -320,6 +325,247 @@ def read_pings(
         n += 1
         if max_pings is not None and n >= max_pings:
             return
+
+
+# ----------------------------------------------------------------------------------------
+# fast header pass: the whole file is walked in big sequential reads and every ping header is decoded with array operations
+# ----------------------------------------------------------------------------------------
+_SCAN_CHUNK = 1 << 24  # bytes per read of the header walk (a few thousand messages)
+_HEAD_DT = np.dtype({
+    "names": ["time_s", "start_depth", "ping_number", "msb1", "validity", "data_format", "pos_a", "pos_b", "units", "n_header",
+              "interval_ns", "adc_gain", "tx_level", "f_start", "f_end", "sweep_ms", "depth", "altitude", "sound", "weighting",
+              "heading", "pitch", "roll", "ms_today", "layback"],
+    "formats": ["<i4", "<u4", "<u4", "<u2", "<u2", "<i2", "<i4", "<i4", "<i2", "<u2",
+                "<u4", "<u2", "<i2", "<u2", "<u2", "<u2", "<i4", "<i4", "<f4", "<i2",
+                "<u2", "<i2", "<i2", "<u4", "<f4"],
+    "offsets": [0, 4, 8, 16, 30, 34, 80, 84, 88, 114, 116, 120, 122, 126, 128, 130, 136, 144, 148, 168, 172, 174, 176, 200, 228],
+    "itemsize": _SONAR_HDR_LEN,
+})
+
+
+def plain_file(source) -> Optional[str]:
+    """The path of ``source`` when it names an ordinary file the fast readers may open themselves (not a file object, not a project
+    container); None otherwise."""
+    if not isinstance(source, (str, os.PathLike)):
+        return None
+    from .store import MAGIC
+
+    try:
+        with open(source, "rb") as f:
+            if f.read(len(MAGIC)) == MAGIC:
+                return None
+    except OSError:
+        return None
+    return os.fspath(source)
+
+
+def _find_sync(f: BinaryIO, start: int) -> Optional[int]:
+    """The position of the first 0x1601 marker at or after ``start`` (None if there is none): what :func:`_resync` finds, without the log."""
+    f.seek(start)
+    chunk_len = 1 << 20
+    while True:
+        base = f.tell()
+        chunk = f.read(chunk_len)
+        if not chunk:
+            return None
+        i = chunk.find(b"\x01\x16")
+        if i >= 0:
+            return base + i
+        if len(chunk) < chunk_len:
+            return None
+        f.seek(base + len(chunk) - 1)
+
+
+@dataclass
+class SonarScan:
+    """The sonar messages of a file as columns: where each starts, its message header fields, and its 240-byte ping header."""
+
+    offset: np.ndarray  # int64, file position of the 16-byte message header
+    version: np.ndarray
+    command: np.ndarray
+    subsystem: np.ndarray
+    channel: np.ndarray
+    size: np.ndarray  # bytes after the 16-byte header
+    heads: np.ndarray  # structured (_HEAD_DT), one record per message
+    events: list  # (file position, text, args): warnings to log, in file order
+    file_size: int
+
+
+def scan_sonar(path: str, wanted: Optional[Iterable[int]]) -> SonarScan:
+    """Walk ``path`` once and collect every type 80 message of the ``wanted`` subsystems (None: all) that is at least as long as a
+    ping header. The walk makes the decisions of :func:`iter_messages` (a bad marker or size is resynchronised on the next marker, a
+    message that runs past the end of the file ends the walk, messages of other types are skipped without being looked at), but reads
+    the file in large blocks instead of three small reads per message."""
+    subs = None if wanted is None else set(wanted)
+    unpack = _HDR.unpack_from
+    rows: list = []
+    head_bytes = bytearray()  # the 240-byte ping headers one after the other
+    events: list = []
+    with open(path, "rb", buffering=0) as f:
+        total = os.fstat(f.fileno()).st_size
+        buf, base, end_buf = b"", 0, 0
+        view = memoryview(buf)
+        pos = 0
+        while True:
+            if pos < base or (pos + 256 > end_buf and end_buf < total):
+                f.seek(pos)
+                buf = f.read(_SCAN_CHUNK)
+                while len(buf) < _SCAN_CHUNK:  # (a short read is not the end of the file on every kind of drive)
+                    more = f.read(_SCAN_CHUNK - len(buf))
+                    if not more:
+                        break
+                    buf += more
+                view = memoryview(buf)
+                base, end_buf = pos, pos + len(buf)
+            rel = pos - base
+            if rel + 16 > len(buf):
+                if rel < len(buf):
+                    events.append((pos, "JSF: truncated message header at byte %d", (pos,)))
+                break
+            marker, ver, _sess, mtype, cmd, sub, chan, _seq, _res, size = unpack(buf, rel)
+            if marker != MARKER or not (0 <= size <= _MAX_MESSAGE):
+                at = _find_sync(f, pos + 1)
+                if at is None:
+                    break
+                events.append((pos, "JSF: lost sync at byte %d, resumed at byte %d", (pos, at)))
+                pos = at
+                continue
+            nxt = pos + 16 + size
+            if mtype != MSG_SONAR or (subs is not None and sub not in subs):
+                pos = nxt
+                continue
+            if nxt > total:
+                events.append((pos, "JSF: truncated message (type %d) at byte %d", (mtype, pos)))
+                break
+            if size < _SONAR_HDR_LEN:
+                events.append((pos, "JSF: sonar message at byte %d shorter than its 240-byte header", (pos,)))
+                pos = nxt
+                continue
+            rows.append((pos, ver, cmd, sub, chan, size))
+            head_bytes += view[rel + 16 : rel + 16 + _SONAR_HDR_LEN]
+            pos = nxt
+    n = len(rows)
+    if n == 0:
+        z = np.zeros(0, np.int64)
+        return SonarScan(z, z, z, z, z, z, np.zeros(0, _HEAD_DT), events, total)
+    offs, vers, cmds, sub_l, chans, sizes = zip(*rows)
+    hv = np.frombuffer(head_bytes, np.uint8).reshape(n, _SONAR_HDR_LEN).view(_HEAD_DT).reshape(n)
+    return SonarScan(np.asarray(offs, np.int64), np.asarray(vers, np.int64), np.asarray(cmds, np.int64), np.asarray(sub_l, np.int64),
+                     np.asarray(chans, np.int64), np.asarray(sizes, np.int64), hv, events, total)
+
+
+def _object_or_none(values: np.ndarray, ok: np.ndarray) -> list:
+    """``values`` as Python numbers, ``None`` where ``ok`` is False."""
+    arr = values.astype(object)
+    arr[~ok] = None
+    return arr.tolist()
+
+
+def _times(h: np.ndarray) -> list:
+    """:func:`_ping_time` of every record of ``h``, with array operations (the odd cases go through the scalar function)."""
+    t = h["time_s"].astype(np.int64)
+    ms = h["ms_today"].astype(np.int64)
+    out = t.astype(np.float64)
+    good = (t > 0) & (ms > 0) & (ms < 86_400_000 + 1000)
+    if good.any():
+        midnight = t - (t % 86400)
+        tail = ms / 1000.0
+        done = ~good
+        for shift in (0, -86400, 86400):  # tolerate midnight rollover between fields
+            cand = midnight + shift + tail
+            hit = ~done & (np.abs(cand - t) < 2.0)
+            out[hit] = cand[hit]
+            done |= hit
+    odd = np.flatnonzero(t <= 0)
+    for i in odd:  # protocol < 8 files carry the time in another field
+        out[i] = _ping_time(h[i : i + 1].tobytes())
+    return out.tolist()
+
+
+def heads_from_scan(scan: SonarScan, side_map) -> list:
+    """The :class:`Ping` of every message of ``scan`` with its samples a zero placeholder, as ``read_pings(headers_only=True)``
+    would give them (same values, same Python types); messages of an unsupported data format are left out, with the same warning."""
+    h = scan.heads
+    n = h.shape[0]
+    if n == 0:
+        for _pos, text, args in scan.events:
+            log.warning(text, *args)
+        return []
+    fmt = h["data_format"].astype(np.int64)
+    n_bytes = scan.size - _SONAR_HDR_LEN
+    n_s = np.where((fmt == 0) | (fmt == 2), n_bytes // 2, n_bytes // 4)
+    supported = (fmt == 0) | (fmt == 2) | (fmt == 1) | (fmt == 9)
+    events = list(scan.events)
+    for i in np.flatnonzero(~supported):
+        events.append((int(scan.offset[i]), "JSF: unsupported data format %d (ping %d); skipped", (int(fmt[i]), int(h["ping_number"][i]))))
+    if log.isEnabledFor(logging.DEBUG):
+        n_header = h["n_header"].astype(np.int64) | (((h["msb1"].astype(np.int64) >> 8) & 0xF) << 16)
+        for i in np.flatnonzero(supported & (n_header != n_s)):
+            events.append((int(scan.offset[i]), "JSF: header says %d samples, message holds %d (using message)", (int(n_header[i]), int(n_s[i]))))
+    for _pos, text, args in sorted(events, key=lambda e: e[0]):
+        (log.debug if text.startswith("JSF: header says") else log.warning)(text, *args)
+
+    msb1 = h["msb1"].astype(np.int64)
+    validity = h["validity"].astype(np.int64)
+    sound = h["sound"].astype(np.float64)
+    sound = np.where((1300.0 < sound) & (sound < 1700.0), sound, DEFAULT_SOUND_SPEED)
+    step = h["interval_ns"].astype(np.float64) * 1e-9 * sound / 2.0
+    start = h["start_depth"].astype(np.float64) * step
+    f_start = (h["f_start"].astype(np.int64) | ((msb1 & 0xF) << 16)) * 10.0
+    f_end = (h["f_end"].astype(np.int64) | (((msb1 >> 4) & 0xF) << 16)) * 10.0
+    freq = _object_or_none((f_start + f_end) / 2.0, (f_start != 0) | (f_end != 0))
+
+    has_pos = (validity & 0x1) != 0
+    units = h["units"].astype(np.int64)
+    a = h["pos_a"].astype(np.int64)
+    b = h["pos_b"].astype(np.int64)
+    geo = has_pos & (units == 2)
+    lon = _object_or_none(a / 10000.0 / 60.0, geo)
+    lat = _object_or_none(b / 10000.0 / 60.0, geo)
+    scale = np.select([units == 1, units == 3, units == 4], [1e-3, 0.1, 0.01], default=0.0)
+    proj = has_pos & ((units == 1) | (units == 3) | (units == 4))
+    x = _object_or_none(a * scale, proj)
+    y = _object_or_none(b * scale, proj)
+    heading = _object_or_none(h["heading"].astype(np.int64) / 100.0, (validity & 0x8) != 0)
+    att = (validity & 0x20) != 0
+    pitch = _object_or_none(h["pitch"].astype(np.int64) * 180.0 / 32768.0, att)
+    roll = _object_or_none(h["roll"].astype(np.int64) * 180.0 / 32768.0, att)
+    alt = h["altitude"].astype(np.int64) / 1000.0
+    altitude = _object_or_none(alt, alt > 0)
+    dep = h["depth"].astype(np.int64) / 1000.0
+    depth = _object_or_none(dep, dep > 0)
+    lay = h["layback"].astype(np.float64)
+    layback = _object_or_none(lay, np.isfinite(lay) & (lay != 0.0))
+    times = _times(h)
+
+    pairs = {}
+    side_of = []
+    stream_of = []
+    for s, c in zip(scan.subsystem.tolist(), scan.channel.tolist()):
+        key = (s, c)
+        v = pairs.get(key)
+        if v is None:
+            v = pairs[key] = (side_map(s, c), f"sub{s}")
+        side_of.append(v[0])
+        stream_of.append(v[1])
+
+    zeros = {}
+    ns_l = n_s.tolist()
+    for k in set(ns_l):
+        zeros[k] = np.broadcast_to(np.float32(0.0), (k,))
+    z_l = [zeros[k] for k in ns_l]
+    metas = [
+        {"format": "jsf", "subsystem": a, "channel": b, "protocol": c, "data_format": d, "weighting": e, "validity": f, "adc_gain": g,
+         "tx_level_pct": hh, "sweep_ms": i, "start_depth_samples": j, "file_offset": k}
+        for a, b, c, d, e, f, g, hh, i, j, k in zip(
+            scan.subsystem.tolist(), scan.channel.tolist(), scan.version.tolist(), fmt.tolist(), h["weighting"].tolist(), validity.tolist(),
+            h["adc_gain"].tolist(), h["tx_level"].tolist(), h["sweep_ms"].tolist(), h["start_depth"].tolist(), scan.offset.tolist())
+    ]
+    cols = (h["ping_number"].tolist(), side_of, stream_of, times, z_l, start.tolist(), step.tolist(), freq, lat, lon, x, y, heading, pitch,
+            roll, altitude, depth, sound.tolist(), layback, metas)
+    if not supported.all():
+        cols = tuple(list(itertools.compress(c, supported.tolist())) for c in cols)
+    return [Ping(*row) for row in zip(*cols)]
 
 
 def iter_nmea(source: Source) -> Iterator[Tuple[float, int, str]]:

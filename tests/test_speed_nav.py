@@ -1,4 +1,5 @@
 """The faster navigation filter gives the numbers of the one before it (bit for bit with NumPy; to rounding with the loop kernel)."""
+import os
 import numpy as np
 import pytest
 
@@ -78,7 +79,11 @@ def test_the_compiled_kernel_agrees_to_rounding():
     K.set_engine("numpy")
     a = nav.filter_fixes(t, E, N, heading_deg=h, zone=48)
     K.set_engine("numba")
-    b = nav.filter_fixes(t, E, N, heading_deg=h, zone=48)
+    K.set_nav_numba(True)  # the compiled smoother is off under the engine numba unless asked for
+    try:
+        b = nav.filter_fixes(t, E, N, heading_deg=h, zone=48)
+    finally:
+        K.set_nav_numba(False)
     assert K.engine() == "numba", "the compiled kernel failed and the filter fell back to numpy"
     for f in FIELDS:
         x, y = getattr(a, f), getattr(b, f)
@@ -93,8 +98,35 @@ def test_a_failing_kernel_falls_back_to_numpy(monkeypatch):
     monkeypatch.setattr(K, "_kalman_rts", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no compiler")))
     monkeypatch.setattr(K, "_kalman_compiled", lambda: K._kalman_rts)
     monkeypatch.setattr(K, "engine", lambda: "numba")
+    monkeypatch.setattr(K, "_nav_numba", True)
     monkeypatch.setattr(K, "_warned", False)
     with pytest.warns(RuntimeWarning, match="numba engine failed"):
         b = nav.filter_fixes(t, E, N, heading_deg=h, zone=48)
     for f in FIELDS:
         assert np.array_equal(getattr(a, f), getattr(b, f))
+
+
+def test_the_engine_numba_leaves_the_compiled_smoother_out_unless_asked(monkeypatch):
+    """Under --engine numba the track is the NumPy one bit for bit (the compiled smoother is only used with --nav-numba)."""
+    t, E, N, h = make_fixes(n_pings=120)
+    K.set_engine("numpy")
+    a = nav.filter_fixes(t, E, N, heading_deg=h, zone=48)
+
+    def boom():
+        raise AssertionError("the compiled smoother was called without --nav-numba")
+
+    monkeypatch.setattr(K, "_kalman_compiled", boom)
+    monkeypatch.setattr(K, "engine", lambda: "numba")
+    monkeypatch.setattr(K, "_nav_numba", False)
+    b = nav.filter_fixes(t, E, N, heading_deg=h, zone=48)
+    for f in FIELDS:
+        assert np.array_equal(getattr(a, f), getattr(b, f))
+
+
+def test_set_nav_numba_reaches_the_batch_processes(monkeypatch):
+    monkeypatch.setattr(K, "_nav_numba", False)
+    monkeypatch.delenv("SIDESCAN_NAV_NUMBA", raising=False)
+    K.set_nav_numba(True)
+    assert K._nav_numba and os.environ["SIDESCAN_NAV_NUMBA"] == "1"
+    K.set_nav_numba(False)
+    assert not K._nav_numba and os.environ["SIDESCAN_NAV_NUMBA"] == ""

@@ -628,7 +628,10 @@ def condition_streamed(plan, read_stream, spec: ConditionSpec, *, freq_hz: Optio
     ``chunk_rows`` pings at a time while the file is read (``plan`` = :class:`sidescan.processing.WaterfallPlan`, ``read_stream()``
     yields the pings of its stream); only the ground-range result (small once ``bin_m`` averages the bins) is kept. The steps that look
     along the track (ping equalisation, stripes, EGN) then run on that result exactly as in :func:`condition`, so the output is the
-    same. The bottom pick reads the file twice more, which costs about a second per 500 MB."""
+    same. The bottom pick reads the file twice more and the ground-range conversion once more, so there are three sweeps after
+    the header pass. That is not cheap (a sweep decodes and resamples every ping again; on a real line it was several seconds each, see
+    ``docs/speed2.md``), which is why a sweep takes whole row blocks straight from large reads of the file (``plan.fill``) and the next
+    block is read from the disk while this one is worked on."""
     spec.validate()
     n = plan.n
     use_tvg = bool(gain and spec.gain_method in ("tvg", "tvg+egn"))

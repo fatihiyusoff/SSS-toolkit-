@@ -191,11 +191,17 @@ class WaterfallPlan:
         """Read the stream once and yield ``(a, b, {"port": data, "stbd": data})`` for consecutive row blocks of at most
         ``chunk_rows`` rows (resampled onto the common range grid; NaN where a side is missing)."""
         chunk_rows = max(1, int(chunk_rows))
+        pings = read_stream()
+        direct = getattr(pings, "fill_blocks", None)  # a JSF stream of sidescan.streaming: whole blocks decoded from the file at once
+        fast = direct(self, chunk_rows) if direct is not None else None
+        if fast is not None:
+            yield from fast
+            return
         a = 0
         b = min(chunk_rows, self.n)
         blk = {s: np.full((b - a, self.n_bins), np.nan, np.float32) for s in ("port", "stbd")}
         k = -1
-        for p in read_stream():
+        for p in pings:
             if p.side not in ("port", "stbd") or p.stream != self.stream:
                 continue
             k += 1
@@ -385,13 +391,14 @@ def _bottom_pass(data: np.ndarray, r: np.ndarray, geo: Tuple[int, int, int], pri
 
     # blocks of at most _PASS_BLOCK_ROWS rows (cut at the worker split too, so every worker gets whole blocks)
     fine = []
-    for a, b in _kernels.blocks(n, _PASS_BLOCK_ROWS):
+    for a, b in _kernels.blocks(n, min(_PASS_BLOCK_ROWS, _PASS_SPLIT_ROWS)):
         fine += [(x, min(x + _PASS_BLOCK_ROWS, b)) for x in range(a, b, _PASS_BLOCK_ROWS)]
     _kernels.run_blocks(one, fine)
     return out
 
 
 _PASS_BLOCK_ROWS = 2048  # pings per block of the bottom pick (the filtered columns of a block are a few MB)
+_PASS_SPLIT_ROWS = 128  # the least pings that a worker thread gets: the row blocks of a streamed line (a few hundred pings) are shared too
 
 
 def _bottom_pass_block(data: np.ndarray, r: np.ndarray, geo: Tuple[int, int, int], prior_i: np.ndarray, window: Tuple[float, float], *,
@@ -523,11 +530,21 @@ def slant_to_ground(wf: Waterfall, altitude: np.ndarray, *, step_m: Optional[flo
     g_max = float(np.sqrt(max(r[-1] ** 2 - h_ref**2, 0.0)))
     g = np.arange(0.0, g_max + step * 0.5, step)
     out = np.full((wf.n_pings, g.size), np.nan, np.float32)
-    for i in range(wf.n_pings):
-        h = altitude[i]
-        if not np.isfinite(h):
-            continue
-        out[i] = np.interp(np.sqrt(g * g + h * h), r, wf.data[i], left=np.nan, right=np.nan)
+    data = wf.data
+    done = False
+    if (_kernels.engine() != "numpy" and r.size >= 3 and g.size > 0 and data.dtype in (np.float32, np.float64) and data.ndim == 2
+            and altitude.shape[0] >= wf.n_pings and bool((np.diff(r) > 0).all()) and bool((np.diff(g) >= 0).all()) and bool(np.isfinite(r).all())):
+        # a compiled loop (it needs no interpreter lock, so the rows run on several threads): the same arithmetic as np.interp
+        data_c = np.ascontiguousarray(data)
+        r64 = np.ascontiguousarray(r, dtype=np.float64)
+        g2 = g * g
+        done = all(_kernels.run_blocks(lambda a, b: _kernels.interp_ground(g2, altitude, r64, data_c, out, a, b), _kernels.blocks(wf.n_pings, 64)))
+    if not done:
+        for i in range(wf.n_pings):
+            h = altitude[i]
+            if not np.isfinite(h):
+                continue
+            out[i] = np.interp(np.sqrt(g * g + h * h), r, wf.data[i], left=np.nan, right=np.nan)
     return replace(wf, data=out, range_m=g, range_type="ground")
 
 
@@ -540,14 +557,19 @@ def decimate_range(wf: Waterfall, factor: int) -> Waterfall:
     n, m = wf.data.shape
     nb = m // f
     out = np.empty((n, nb), np.float32)
-    rows = max(1, int(2e7 // max(m, 1)))
-    for r0 in range(0, n, rows):
-        blk = wf.data[r0 : r0 + rows, : nb * f]
-        ok = np.isfinite(blk)
-        v = np.where(ok, blk, 0.0).astype(np.float32).reshape(blk.shape[0], nb, f).sum(axis=2)
-        c = ok.reshape(blk.shape[0], nb, f).sum(axis=2)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            out[r0 : r0 + rows] = np.where(c > 0, v / np.maximum(c, 1), np.nan)
+    rows = max(1, int(4e6 // max(m, 1)))
+
+    def part(a: int, b: int) -> None:  # rows are independent: the blocks may run on several threads
+        for r0 in range(a, b, rows):
+            r1 = min(r0 + rows, b)
+            blk = wf.data[r0:r1, : nb * f]
+            ok = np.isfinite(blk)
+            v = np.where(ok, blk, 0.0).astype(np.float32, copy=False).reshape(blk.shape[0], nb, f).sum(axis=2)
+            c = ok.reshape(blk.shape[0], nb, f).sum(axis=2)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                out[r0:r1] = np.where(c > 0, v / np.maximum(c, 1), np.nan)
+
+    _kernels.run_blocks(part, _kernels.blocks(n, 128))
     return replace(wf, data=out, range_m=wf.range_m[: nb * f].reshape(nb, f).mean(axis=1))
 
 

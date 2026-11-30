@@ -19,8 +19,10 @@ If the compiled loop fails for any reason (a numba version that rejects it, say)
 
 Two more things live here:
 
-* :func:`kalman_rts`, the Kalman filter and smoother pass of :func:`sidescan.nav.filter_fixes`, as loops over 8 x 8 matrices (same
-  engines; the numbers agree with the NumPy version to rounding, about 1e-12 relative, not bit for bit; ``tests/test_speed_nav.py``).
+* :func:`kalman_rts`, the Kalman filter and smoother pass of :func:`sidescan.nav.filter_fixes`, as loops over 8 x 8 matrices (the numbers
+  agree with the NumPy version to rounding, about 1e-12 relative, not bit for bit; ``tests/test_speed_nav.py``). Because a track that
+  differs in its last digits moves a few samples into the next pixel, the engines numba and auto leave it out unless
+  ``--nav-numba`` (``SIDESCAN_NAV_NUMBA=1``) is given; the engine ``python`` always runs it, for tests.
 * :func:`run_blocks` / :func:`blocks` / :func:`uniform_filter1d_blocks`: a few threads for the stages whose rows or columns are
   independent (bottom pick, stripe removal, gain). They never change a number. ``SIDESCAN_ROW_THREADS=n`` sets how many (default:
   half the cores, at most 6, because the port and starboard side already run on two threads), ``SIDESCAN_THREADS=1`` turns every
@@ -46,6 +48,18 @@ except Exception:  # not installed, or an install that does not import
 ENGINES = ("numpy", "numba", "auto", "python")
 _engine = os.environ.get("SIDESCAN_ENGINE", "numpy").strip().lower() or "numpy"
 _warned = False
+# The compiled Kalman smoother of the navigation agrees with the NumPy one to rounding, not bit for bit, and a track that differs in its
+# last digits moves a few samples into the next pixel (18 pixels of 2.6e9 differed on a real 2 GB line). So the engines numba and auto do
+# NOT use it unless asked (--nav-numba, SIDESCAN_NAV_NUMBA=1); it saves only a few seconds. The engine "python" always runs it (tests).
+_nav_numba = os.environ.get("SIDESCAN_NAV_NUMBA", "").strip() == "1"
+
+
+def set_nav_numba(flag: bool) -> None:
+    """Allow (True) or forbid (False) the compiled Kalman smoother under the engines numba / auto. The environment variable is set too,
+    so that the processes of a batch (``--jobs``) do the same."""
+    global _nav_numba
+    _nav_numba = bool(flag)
+    os.environ["SIDESCAN_NAV_NUMBA"] = "1" if flag else ""
 
 
 def set_engine(name: str) -> None:
@@ -177,6 +191,102 @@ def scatter_batch(Ev, Nv, sb, cb, gs, A, B, u32, west, north_edge, pixel_m, H, W
             warnings.warn(f"the numba engine failed ({type(e).__name__}: {str(e)[:200]}); using numpy", RuntimeWarning)
             _warned = True
         _engine = "numpy"
+        return False
+
+
+# ----------------------------------------------------------------------------------------------------------------------------------
+# slant range -> ground range: np.interp of every ping at its own ground grid, as a loop that does not hold the interpreter
+# ----------------------------------------------------------------------------------------------------------------------------------
+def _interp_ground(g2, alt, r, data, out, a, b):
+    """``out[i] = np.interp(np.sqrt(g * g + alt[i] ** 2), r, data[i], left=nan, right=nan)`` for the rows ``a:b`` that have a finite
+    altitude (``g2`` = ``g * g``; the other rows of ``out`` are left as they are). The arithmetic is that of ``numpy.interp`` (the
+    segment of every x is found, then ``slope * (x - r[j]) + data[j]`` in float64, with its fallbacks when that is NaN), and the x of a
+    ping rise with the sample, so the segment is found by stepping forward, not by a search."""
+    nb = r.shape[0]
+    m_out = g2.shape[0]
+    x_first = r[0]
+    x_last = r[nb - 1]
+    for i in range(a, b):
+        h = alt[i]
+        if not (h - h == 0.0):  # NaN or infinite
+            continue
+        h2 = h * h
+        j = 0
+        for m in range(m_out):
+            x = math.sqrt(g2[m] + h2)
+            if x > x_last or x < x_first:
+                out[i, m] = np.nan
+                continue
+            while j < nb - 1 and r[j + 1] <= x:
+                j += 1
+            f0 = np.float64(data[i, j])
+            if j == nb - 1 or r[j] == x:
+                res = f0
+            else:
+                f1 = np.float64(data[i, j + 1])
+                slope = (f1 - f0) / (r[j + 1] - r[j])
+                res = slope * (x - r[j]) + f0
+                if res != res:  # NaN: try the other end of the segment, as numpy does
+                    res = slope * (x - r[j + 1]) + f1
+                    if res != res and f0 == f1:
+                        res = f0
+            out[i, m] = res
+
+
+_interp_jit = None
+_interp_state = {"checked": False, "bad": False}
+
+
+def _interp_probe(fn) -> bool:
+    """Run ``fn`` on a small case with the edge cases (outside the range on both sides, NaN samples, the last point) and compare it
+    with ``numpy.interp`` bit for bit: a compiler or a platform that does the arithmetic differently is caught here."""
+    rng = np.random.default_rng(7)
+    nb, m_out, rows = 120, 150, 6
+    r = 1.0 + np.cumsum(0.02 + 0.01 * rng.random(nb))
+    g = np.arange(m_out) * 0.05
+    alt = np.array([3.0, 2.2, np.nan, 5.5, 0.4, 1.0])
+    data = (rng.random((rows, nb)) * 1000.0).astype(np.float32)
+    data[0, 10] = np.nan
+    data[1, 20:23] = np.nan
+    data[3, 30:34] = 5.0
+    want = np.full((rows, m_out), np.nan, np.float32)
+    have = want.copy()
+    for i in range(rows):
+        if np.isfinite(alt[i]):
+            want[i] = np.interp(np.sqrt(g * g + alt[i] * alt[i]), r, data[i], left=np.nan, right=np.nan)
+    fn(g * g, alt, r, data, have, 0, rows)
+    return bool(np.array_equal(want, have, equal_nan=True))
+
+
+def interp_ground(g2: np.ndarray, alt: np.ndarray, r: np.ndarray, data: np.ndarray, out: np.ndarray, a: int, b: int) -> bool:
+    """Run :func:`_interp_ground` on the rows ``a:b`` with the current engine; True when it did the work, False when the caller must use
+    ``numpy.interp`` (engine numpy, or a compiled loop that failed or did not agree with ``numpy.interp`` on the check above).
+
+    The caller guarantees that ``r`` is strictly increasing and ``g2`` does not decrease."""
+    global _interp_jit
+    eng = engine()
+    if eng == "numpy" or _interp_state["bad"]:
+        return False
+    if eng == "python":
+        _interp_ground(g2, alt, r, data, out, a, b)
+        return True
+    try:
+        with _lock:
+            if _interp_jit is None:
+                _interp_jit = _nb.njit(cache=True, nogil=True)(_interp_ground)
+            if not _interp_state["checked"]:
+                ok = _interp_probe(_interp_jit)
+                _interp_state["checked"] = True
+                if not ok:
+                    _interp_state["bad"] = True
+                    warnings.warn("the compiled slant-to-ground loop does not agree with numpy.interp on this machine; using numpy", RuntimeWarning)
+                    return False
+        _interp_jit(g2, alt, r, data, out, a, b)
+        return True
+    except Exception as e:  # a numba that cannot compile it: carry on with NumPy, say so once
+        if not _interp_state["bad"]:
+            warnings.warn(f"the numba slant-to-ground loop failed ({type(e).__name__}: {str(e)[:200]}); using numpy", RuntimeWarning)
+        _interp_state["bad"] = True
         return False
 
 
@@ -470,7 +580,7 @@ def kalman_rts(F, Q, Qbias, s_grid, x0, P0, ip, iv, ib, nb, order, starts, dlt, 
     """Run :func:`_kalman_rts` with the current engine; ``(xs, Ps)``, or None when the caller must use its NumPy code."""
     global _engine, _warned
     eng = engine()
-    if eng == "numpy":
+    if eng == "numpy" or (eng == "numba" and not _nav_numba):
         return None
     f64 = np.ascontiguousarray
     args = (f64(F, np.float64), f64(Q, np.float64), f64(Qbias, np.float64), f64(s_grid, np.float64), f64(x0, np.float64),
