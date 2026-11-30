@@ -177,8 +177,11 @@ def test_saved_edits_are_used_by_process_line_and_the_cli(jsf_path, tmp_path, li
     from sidescan import cli
     import csv
 
+    runs = []
+
     def run(*extra):
-        out = tmp_path / ("o_" + "_".join(extra).replace("/", "") + ".csv")
+        runs.append(extra)  # a numbered name: the arguments themselves can hold a full path, which is not a legal file name on Windows
+        out = tmp_path / f"o_{len(runs)}.csv"
         code = cli.main(["navfilter", str(p), "--stream", "sub20", "--nav-csv", "-o", str(out.with_suffix("")), *extra])
         assert code == 0
         with open(str(out.with_suffix("")) + ".nav.csv") as fh:
