@@ -527,7 +527,8 @@ the program expands it itself, because the Windows command prompt does not) and 
 them one by one. Each line runs in its own process, several at the same time, so the Python parts that do not use all the cores on a
 single line (reading, gain, navigation) overlap too. `-o` is then the output folder (default: next to each file; two lines with the
 same name going to one folder are refused before anything runs). `--workers` is the whole CPU budget and `--jobs N` how many lines
-share it: the default is half the budget, at most 4, so `--workers auto` on 12 cores runs 4 lines with 3 tile threads each; `--jobs 1`
+share it: the default is half the budget, at most 2, so `--workers auto` on 12 cores runs 2 lines with 6 tile threads each (one real line at 0.1 m with
+`--fast-gain` peaked at 3.4 GB, so more lines at once can run a 16 GB PC out of memory: raise `--jobs` only after watching the memory); `--jobs 1`
 runs the lines one after the other (and is the way to get a `--profile` of every line: the table of a parallel run only times the
 whole batch). One line that fails is reported at the end and does not stop the others. Every line in a batch needs its own memory, so
 if the PC starts swapping, lower `--jobs`. Not yet timed on real lines.

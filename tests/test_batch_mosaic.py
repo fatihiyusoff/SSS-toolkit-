@@ -92,9 +92,10 @@ def test_two_lines_with_the_same_name_in_one_folder_are_refused(tmp_path, jsf_pa
 
 
 @pytest.mark.parametrize("workers,jobs,n,expect", [
-    (12, None, 9, (4, 3)),     # his PC: 12 cores, 9 lines -> 4 lines at once, 3 tile threads each
+    (12, None, 9, (2, 6)),     # his PC: 12 cores, 9 lines -> 2 lines at once (about 3.4 GB each), 6 tile threads each
     (12, None, 2, (2, 6)),     # fewer lines than jobs: all the cores are still used
     (2, None, 5, (1, 2)),      # a small machine: one line at a time
+    (12, "4", 9, (4, 3)),     # more lines at once only when asked
     (12, "1", 9, (1, 12)),     # --jobs 1: the whole budget goes to the tiles of one line
     (12, "6", 9, (6, 2)),
     (12, "50", 3, (3, 4)),     # never more jobs than lines
@@ -108,6 +109,6 @@ def test_job_plan_splits_the_cpu_budget(workers, jobs, n, expect, monkeypatch):
 
 def test_job_plan_without_workers_uses_the_cpu_count(monkeypatch):
     monkeypatch.setattr(cli.os, "cpu_count", lambda: 8)
-    assert cli._plan_jobs(SimpleNamespace(workers=None, jobs=None), 10) == (4, 2)
+    assert cli._plan_jobs(SimpleNamespace(workers=None, jobs=None), 10) == (2, 4)
     monkeypatch.setattr(cli.os, "cpu_count", lambda: 64)
-    assert cli._plan_jobs(SimpleNamespace(workers=None, jobs=None), 10) == (4, 4)  # the budget is at most 16
+    assert cli._plan_jobs(SimpleNamespace(workers=None, jobs=None), 10) == (2, 8)  # the budget is at most 16

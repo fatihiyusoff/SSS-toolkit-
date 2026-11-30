@@ -692,11 +692,12 @@ def _batch_prefix(args, path: str, out_dir: Optional[str]) -> str:
 
 def _plan_jobs(args, n_lines: int) -> "tuple[int, int]":
     """``(lines at the same time, tile threads per line)`` for a batch. ``--workers`` is the whole CPU budget (default: all cores, at most 16,
-    for a batch); ``--jobs`` is how many lines run at once (default auto: half the budget, at most 4, at most the number of lines)."""
+    for a batch); ``--jobs`` is how many lines run at once (default auto: half the budget, at most 2, at most the number of lines).
+    Two, because one real line at 0.1 m peaked at about 3.4 GB: four at once would not fit in 16 GB."""
     budget = mosaic_mod._workers if args.workers else min(16, os.cpu_count() or 1)
     jobs = getattr(args, "jobs", None)
     if jobs in (None, "auto"):
-        jobs = min(n_lines, 4, max(1, budget // 2))
+        jobs = min(n_lines, 2, max(1, budget // 2))
     else:
         jobs = max(1, min(int(jobs), n_lines))
     return jobs, max(1, budget // jobs)
@@ -1178,7 +1179,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                    help="the line file; or several files (wildcards such as *.jsf work on Windows too): one mosaic per line, several at the same time")
     p.add_argument("-o", "--output", help="output prefix (default: <file>.mosaic); with several lines: the output FOLDER (default: next to each file)")
     p.add_argument("--jobs", default=None, metavar="N",
-                   help="several lines: how many run at the same time, each in its own process (default auto = half of --workers, at most 4; "
+                   help="several lines: how many run at the same time, each in its own process (default auto = half of --workers, at most 2; "
                         "1 = one after the other). --workers is then the whole CPU budget, shared by the lines. More lines at once need more memory")
     p.add_argument("--stream", help="LF / HF (JSF sub20 / sub21), or a stream name such as f125 / f410 (XTF); default: most pings")
     p.add_argument("--pixel", type=float, default=0.1, help="pixel size in metres (default 0.1)")
