@@ -1098,6 +1098,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--workers", default=None, metavar="N",
                     help="build this many mosaic tiles at the same time (a number, or auto = the CPU cores; default 1). The result is the "
                          "same; it only helps for long lines, which are built tile by tile")
+    ap.add_argument("--zlib-level", type=int, default=None, metavar="N",
+                    help="GeoTIFF compression level 1 to 9: 1 writes fastest and makes larger files, 9 slowest and smallest. The pixels are the same at "
+                         "every level. Default: the library's own. On a big mosaic the writing is a large part of the time: try --zlib-level 1")
     ap.add_argument("--profile", action="store_true",
                     help="time the stages of the command (read, gain, mosaic, write) and the peak memory; the table is printed and saved "
                          "to sidescan_profile.txt (put it before the command: sidescan --profile mosaic ...)")
@@ -1312,6 +1315,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.workers:
         try:
             mosaic_mod.set_workers(args.workers)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+    if args.zlib_level is not None:
+        try:
+            from . import exporter as _exporter
+
+            _exporter.set_zlib_level(args.zlib_level)
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
