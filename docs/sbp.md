@@ -126,3 +126,15 @@ What the adapter cannot do without changing `jsf.py` (not touched here):
 - Swell/heave filter and tide correction (a proper depth below datum) once the user wants that.
 - Flatten on seabed, bandpass, spectral whitening, stacking and mute are natural next steps.
 - Add a keyword to `SegyWriter` for the rev 2 trace header extension if a client needs it.
+
+## Seabed pick guided by the recorded altitude (`--guide altitude`)
+
+`sbp FILE.jsf --guide altitude [--guide-width M]` keeps the pick within `--guide-width` metres (default 3) of the sonar altitude recorded in
+each ping, and ignores an altitude that differs from the median of its 25 neighbours by more than that (a placeholder such as 15.0 or a
+spike). It is off by default.
+
+Tried on one real line (`B4-L150`, 3623 traces): the plain pick and the altitude agreed within 0.2 m on most of the line, and differed by up
+to 9 m over about 400 m where the seabed drops into a trough (two-way time 0.034 s to 0.047 s). The guided pick then follows the altitude. In a
+trough the recorded altitude may be the first, off-nadir echo from the walls, which is earlier than the seabed under the sonar, so **the guide
+is not the truth there**: it removes the jumps to a stronger reflector below the seabed, and it can also hold the pick above a real dip.
+Which of the two is right in that stretch has not been decided; compare with multibeam bathymetry along the line.

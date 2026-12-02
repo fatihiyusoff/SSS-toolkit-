@@ -573,8 +573,26 @@ class SeabedPick:
         return twt_to_depth(self.twt_s, velocity, reference_depth_m)
 
 
+def _drop_altitude_spikes(alt: np.ndarray, limit_m: float, window: int = 25) -> np.ndarray:
+    """The altitudes with those that differ from the median of their ``window`` neighbours by more than ``limit_m`` set to NaN (a recorded
+    altitude can be a placeholder such as the lowest value of a range, or a spike); NaN stays NaN."""
+    n = alt.size
+    if n == 0:
+        return alt
+    half = window // 2
+    pad = np.concatenate([np.full(half, np.nan), alt, np.full(half, np.nan)])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN windows
+        med = np.nanmedian(np.lib.stride_tricks.sliding_window_view(pad, 2 * half + 1), axis=1)
+    out = alt.copy()
+    out[np.isfinite(med) & (np.abs(alt - med) > limit_m)] = np.nan
+    return out
+
+
 def pick_seabed(tr: SbpTraces, *, min_twt_s: Optional[float] = None, max_twt_s: Optional[float] = None, max_jump_s: float = 0.002,
-                jump_penalty: float = 0.02, smooth_s: Optional[float] = None, prefer_early: float = 0.0) -> SeabedPick:
+                jump_penalty: float = 0.02, smooth_s: Optional[float] = None, prefer_early: float = 0.0,
+                guide_altitude_m: Optional[np.ndarray] = None, guide_halfwidth_m: float = 3.0,
+                velocity: float = DEFAULT_VELOCITY) -> SeabedPick:
     """First-pass seabed pick: the strongest reflector, forced to be continuous.
 
     1. Take the envelope (computed if the container holds the raw signal) and put all traces on one time axis.
@@ -585,6 +603,12 @@ def pick_seabed(tr: SbpTraces, *, min_twt_s: Optional[float] = None, max_twt_s: 
        between neighbouring traces and each sample of movement costs ``jump_penalty`` (dynamic programming).
        ``prefer_early`` (score per full window) favours shallower events over deeper ones of similar strength.
     4. Refine each pick to a fraction of a sample by fitting a parabola to the envelope around it.
+
+    ``guide_altitude_m`` (one value per trace, metres, NaN where unknown): the height of the sonar above the seabed that the
+    system recorded in each ping. The pick is then kept within ``guide_halfwidth_m`` metres of the two-way time of that height
+    at ``velocity`` (samples outside get a score of -1, as if there were no data); traces without a finite height are not
+    limited, and a height that differs from the median of its 25 neighbours by more than the half width (a placeholder or a spike) is
+    treated as unknown. This stops the pick from jumping to a stronger reflector below the seabed or to a multiple.
 
     The path is found for the traces given, so pick a block at a time with care: the first trace of the next block
     is not tied to the last of this one. Memory: one byte (or two) per trace per window sample for the back-pointers.
@@ -612,6 +636,17 @@ def pick_seabed(tr: SbpTraces, *, min_twt_s: Optional[float] = None, max_twt_s: 
     if prefer_early:
         score -= np.float32(prefer_early) * (np.arange(n_rows, dtype=np.float32) / max(n_rows - 1, 1))[None, :]
     score[~valid] = -1.0  # never pick where there is no data
+    if guide_altitude_m is not None:
+        ga = np.asarray(guide_altitude_m, np.float64).reshape(-1)
+        if ga.size != tr.n_traces:
+            raise SbpError(f"the guide has {ga.size} values for {tr.n_traces} traces")
+        ga = _drop_altitude_spikes(ga, float(guide_halfwidth_m))
+        t_row = lo_t + np.arange(n_rows, dtype=np.float64) * dt
+        t_guide = 2.0 * ga / float(velocity)
+        hw = 2.0 * float(guide_halfwidth_m) / float(velocity)
+        outside = np.abs(t_row[None, :] - t_guide[:, None]) > hw
+        outside &= np.isfinite(t_guide)[:, None]
+        score[outside] = -1.0
     n = tr.n_traces
     J = max(1, int(round(max_jump_s / dt)))
     J = min(J, max(1, n_rows - 1))

@@ -981,8 +981,16 @@ def cmd_sbp(args) -> int:
     pick = None
     with profiling.stage("seabed pick"):
         try:
+            guide = None
+            if args.guide == "altitude":
+                guide = tr.aux.get("altitude_m")
+                if guide is None or not np.isfinite(guide).any():
+                    raise _sbp.SbpError("--guide altitude needs the sonar altitude in the file's pings; there is none here (use --min-ms / --max-ms)")
+                print(f"seabed pick guided by the altitude in the pings, within {args.guide_width:g} m "
+                      f"({int(np.isfinite(guide).sum())} of {tr.n_traces} traces have one)")
             pick = _sbp.pick_seabed(tr, min_twt_s=(args.min_ms / 1e3 if args.min_ms is not None else None),
-                                    max_twt_s=(args.max_ms / 1e3 if args.max_ms is not None else None))
+                                    max_twt_s=(args.max_ms / 1e3 if args.max_ms is not None else None),
+                                    guide_altitude_m=guide, guide_halfwidth_m=args.guide_width, velocity=args.velocity)
             d = pick.depth_m(args.velocity)
             fin = np.isfinite(d)
             print(f"seabed pick (first pass, velocity {args.velocity:g} m/s): {np.nanmin(pick.twt_s) * 1e3:.1f} to {np.nanmax(pick.twt_s) * 1e3:.1f} ms two-way, "
@@ -1227,6 +1235,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--range-db", type=float, default=45.0, help="dynamic range of the picture in dB (default 45)")
     p.add_argument("--min-ms", type=float, default=None, help="seabed pick: earliest two-way time, ms (skip the direct pulse)")
     p.add_argument("--max-ms", type=float, default=None, help="seabed pick: latest two-way time, ms (skip the multiples)")
+    p.add_argument("--guide", choices=("none", "altitude"), default="none",
+                   help="seabed pick: altitude = keep the pick near the sonar altitude recorded in each ping (JSF), so it cannot jump to a stronger "
+                        "reflector below the seabed; none (default) = the strongest continuous reflector")
+    p.add_argument("--guide-width", type=float, default=3.0, metavar="M",
+                   help="with --guide altitude: how far from the recorded altitude the pick may go, metres (default 3)")
     p.add_argument("--max-columns", type=int, default=4000, help="average traces so the picture is at most this wide (default 4000)")
     p.add_argument("--cmap", default="gray_r", help="matplotlib colour map of the picture (default gray_r)")
     p.add_argument("--pick-csv", action="store_true", help="also write the seabed pick as a CSV")

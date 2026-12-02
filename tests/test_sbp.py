@@ -484,3 +484,23 @@ def test_end_to_end_jsf_to_image_and_pick(tmp_path):
     assert np.all(np.abs(pick.twt_s - truth) < 3 * DT)
     im = sbp.make_image(got, domain="depth", gain={"exponent": 1.0})
     assert im.image.shape[1] == 60 and im.distance_m is not None and im.distance_m[-1] > 0
+
+
+def test_pick_guide_keeps_the_pick_near_the_recorded_altitude():
+    """A deeper reflector louder than the seabed over a stretch of traces: without a guide the pick follows it, with the altitude it does not."""
+    tr, truth = synth_section(seed=3)
+    d = tr.data.copy()
+    wavelet = ricker(61, 3000.0)
+    for i in range(40, 80):
+        k = int(round((truth[i] + 0.012) / DT))
+        d[i, k - 30 : k + 31] += 3.0 * wavelet
+    tr2 = tr.with_data(d)
+    free = sbp.pick_seabed(tr2, min_twt_s=0.005, max_twt_s=0.100)
+    assert np.abs(free.twt_s - truth)[40:80].max() > 0.008  # the plain pick is led away
+    alt = truth * 750.0 + 0.3
+    alt[10] = np.nan  # a trace without altitude is not limited
+    alt[95] = 15.0  # a placeholder far from its neighbours is ignored, not followed
+    guided = sbp.pick_seabed(tr2, min_twt_s=0.005, max_twt_s=0.100, guide_altitude_m=alt, guide_halfwidth_m=3.0, velocity=1500.0)
+    assert np.abs(guided.twt_s - truth).max() < 3 * DT
+    with pytest.raises(sbp.SbpError, match="guide has"):
+        sbp.pick_seabed(tr2, guide_altitude_m=alt[:5])
