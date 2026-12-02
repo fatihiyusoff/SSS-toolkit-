@@ -1066,12 +1066,11 @@ def cmd_sbpgui(args) -> int:
         return 2
     kw = dict(velocity=args.velocity, subsystem=args.subsystem, step=max(1, int(args.step)), max_traces=args.max_traces)
     if args.selftest:
-        if sys.platform != "win32":  # on Windows Qt's hidden mode has no fonts and can stall: a real window flashes up instead
-            os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # no window appears (Windows prints harmless font warnings; it passed there)
         import faulthandler
 
         faulthandler.enable()  # a crash inside Qt prints where it happened
-        print("self-test: reading the line and opening the window (a window may flash up; do not touch the mouse) ...", flush=True)
+        print("self-test: reading the line and opening the window (no window appears; the font warnings are harmless) ...", flush=True)
         from . import sbpqt
 
         png = args.selftest_png
