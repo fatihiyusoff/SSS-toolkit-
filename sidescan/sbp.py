@@ -182,7 +182,7 @@ class SbpTraces:
 
     def along_track_m(self) -> Optional[np.ndarray]:
         """Distance along the track in metres per trace, or None if there are fewer than two positions."""
-        return along_track_m(self.x, self.y, self.coord_kind)
+        return along_track_m(self.x, self.y, self.coord_kind, smooth_fixes=TRACK_SMOOTH_FIXES)
 
 
 def _per_trace(a, n: int, name: str, default: Optional[float] = None) -> np.ndarray:
@@ -198,17 +198,45 @@ def _per_trace(a, n: int, name: str, default: Optional[float] = None) -> np.ndar
     return arr
 
 
-def along_track_m(x, y, kind: str) -> Optional[np.ndarray]:
+TRACK_SMOOTH_FIXES = 15.0  # default smoothing of the positions for the distance axis, in position fixes (0 = the raw positions)
+
+
+def _smooth_positions(v: np.ndarray, sigma: float, median: int = 9) -> np.ndarray:
+    """A running median (``median`` points) and then a Gaussian (``sigma`` points) of a sequence of positions. The ends are padded by point
+    reflection, so a straight, evenly spaced sequence comes back unchanged."""
+    n = v.size
+    if n < 3 or sigma <= 0:
+        return v
+    k = int(min(n - 1, max(4 * sigma, median)))
+    pad = np.concatenate([2 * v[0] - v[1 : k + 1][::-1], v, 2 * v[-1] - v[-k - 1 : -1][::-1]])
+    if median > 1:
+        pad = ndi.median_filter(pad, size=min(median, pad.size), mode="nearest")
+    pad = ndi.gaussian_filter1d(pad, sigma, mode="nearest", truncate=4.0)
+    return pad[k : k + n]
+
+
+def along_track_m(x, y, kind: str, smooth_fixes: float = 0.0) -> Optional[np.ndarray]:
     """Cumulative distance (m) along a track of positions. Geographic degrees use a local ellipsoidal step
     (WGS 84 radii at the mid latitude of each step: accurate to well under 0.1 % for trace-to-trace steps);
     projected metres use plain geometry. Traces without a position get the distance interpolated between their
-    neighbours. Returns None for fewer than two positions or an unknown kind."""
+    neighbours. Returns None for fewer than two positions or an unknown kind.
+
+    ``smooth_fixes``: positions that come from a noisy fix (USBL, about one per second, repeated on every trace until the next one) add
+    their jitter to the distance, many times the real length. With ``smooth_fixes`` > 0 the distinct fixes are smoothed (a running median of
+    9 and a Gaussian of that many fixes) before the steps are added, and the distance of every trace is interpolated between the fixes."""
     x = np.asarray(x, float)
     y = np.asarray(y, float)
     ok = np.isfinite(x) & np.isfinite(y)
     if kind not in ("geographic", "projected") or ok.sum() < 2:
         return None
-    xi, yi = x[ok], y[ok]
+    idx = np.arange(len(x))
+    xi, yi, ii = x[ok], y[ok], idx[ok]
+    if smooth_fixes > 0:
+        first = np.r_[True, (np.diff(xi) != 0) | (np.diff(yi) != 0)]  # a fix is a run of equal positions
+        if first.sum() >= 2:
+            xi = _smooth_positions(xi[first], smooth_fixes)
+            yi = _smooth_positions(yi[first], smooth_fixes)
+            ii = ii[first]
     if kind == "geographic":
         lat = np.radians((yi[1:] + yi[:-1]) / 2.0)
         s2 = np.sin(lat) ** 2
@@ -222,8 +250,7 @@ def along_track_m(x, y, kind: str) -> Optional[np.ndarray]:
     else:
         step = np.hypot(np.diff(xi), np.diff(yi))
     d_ok = np.concatenate([[0.0], np.cumsum(step)])
-    idx = np.arange(len(x))
-    return np.interp(idx, idx[ok], d_ok)
+    return np.interp(idx, ii, d_ok)
 
 
 # ------------------------------------------------------------------------------------------

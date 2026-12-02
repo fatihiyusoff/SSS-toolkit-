@@ -504,3 +504,30 @@ def test_pick_guide_keeps_the_pick_near_the_recorded_altitude():
     assert np.abs(guided.twt_s - truth).max() < 3 * DT
     with pytest.raises(sbp.SbpError, match="guide has"):
         sbp.pick_seabed(tr2, guide_altitude_m=alt[:5])
+
+
+def test_smoothed_distance_is_exact_on_an_even_straight_track_and_ignores_jitter():
+    n = 600
+    xs = np.arange(n) * 0.5  # metres east, evenly
+    ys = np.zeros(n)
+    d0 = sbp.along_track_m(xs, ys, "projected")
+    d1 = sbp.along_track_m(xs, ys, "projected", smooth_fixes=15.0)
+    assert np.allclose(d0, d1, atol=1e-6)  # nothing to smooth: the same distances, ends included
+    # one fix every 3 traces, with jitter of a few metres: the raw steps add up to far more than the track
+    rng = np.random.default_rng(1)
+    fx = np.repeat(xs[::3] + rng.normal(0, 3.0, n // 3), 3)
+    fy = np.repeat(rng.normal(0, 3.0, n // 3), 3)
+    raw = sbp.along_track_m(fx, fy, "projected")[-1]
+    sm = sbp.along_track_m(fx, fy, "projected", smooth_fixes=15.0)[-1]
+    assert raw > 2.0 * xs[-1]
+    assert abs(sm - xs[-1]) < 0.05 * xs[-1]
+
+
+def test_smoothed_distance_keeps_traces_without_a_position():
+    x = np.arange(200, dtype=float)
+    y = np.zeros(200)
+    x[50:60] = np.nan
+    y[50:60] = np.nan
+    d = sbp.along_track_m(x, y, "projected", smooth_fixes=5.0)
+    assert np.all(np.isfinite(d)) and np.all(np.diff(d) >= 0)
+    assert d[-1] == pytest.approx(199.0, abs=0.5)

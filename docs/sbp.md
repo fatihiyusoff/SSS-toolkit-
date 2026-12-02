@@ -138,3 +138,13 @@ to 9 m over about 400 m where the seabed drops into a trough (two-way time 0.034
 trough the recorded altitude may be the first, off-nadir echo from the walls, which is earlier than the seabed under the sonar, so **the guide
 is not the truth there**: it removes the jumps to a stronger reflector below the seabed, and it can also hold the pick above a real dip.
 Which of the two is right in that stretch has not been decided; compare with multibeam bathymetry along the line.
+
+## Distance along the line (`--track-smooth`)
+
+The positions of a towed sonar come from a noisy fix (USBL, about one per second, repeated on every trace until the next). Adding up the raw
+steps adds the jitter too: on one real line (`B4-L150`, 1008 m from end to end) the raw positions add up to 3610 m, and the profile's
+horizontal axis came out 3.6 times too long. The distance is now worked out from the distinct fixes smoothed by a running median of 9 and a
+Gaussian of 15 fixes (about 15 s), interpolated to every trace: 996 m on that line. The ends are padded by point reflection, so an evenly
+spaced straight track is not changed. `--track-smooth N` changes the 15 (0 = the raw positions); the summary prints both lengths. Only the
+distance axis changes: the positions in the pick CSV and in an exported SEG-Y are the recorded ones. A sharp turn of a line is flattened a
+little by the smoothing; for a precise track use the side scan navigation filter (`navfilter`).

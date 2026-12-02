@@ -975,6 +975,16 @@ def cmd_sbp(args) -> int:
         print(f"time: {_iso(float(np.nanmin(tr.time)))} to {_iso(float(np.nanmax(tr.time)))}")
     if tr.water_depth_m is not None and np.isfinite(tr.water_depth_m).any():
         print(f"water depth recorded in the file: {np.nanmin(tr.water_depth_m):.1f} to {np.nanmax(tr.water_depth_m):.1f} m")
+    if args.track_smooth is not None:
+        _sbp.TRACK_SMOOTH_FIXES = max(0.0, float(args.track_smooth))
+    dist_s = tr.along_track_m()
+    if dist_s is not None:
+        raw = _sbp.along_track_m(tr.x, tr.y, tr.coord_kind)
+        msg = f"track length: {np.nanmax(dist_s):.0f} m"
+        if _sbp.TRACK_SMOOTH_FIXES > 0:
+            msg += f" (positions smoothed over {_sbp.TRACK_SMOOTH_FIXES:g} fixes; the raw positions add up to {np.nanmax(raw):.0f} m"
+            msg += " - the difference is position jitter)" if np.nanmax(raw) > 1.2 * np.nanmax(dist_s) else ")"
+        print(msg)
     prefix = args.output or os.path.splitext(args.file)[0] + ".sbp"
     os.makedirs(os.path.dirname(os.path.abspath(prefix)), exist_ok=True)
     outs: List[str] = []
@@ -1235,6 +1245,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--range-db", type=float, default=45.0, help="dynamic range of the picture in dB (default 45)")
     p.add_argument("--min-ms", type=float, default=None, help="seabed pick: earliest two-way time, ms (skip the direct pulse)")
     p.add_argument("--max-ms", type=float, default=None, help="seabed pick: latest two-way time, ms (skip the multiples)")
+    p.add_argument("--track-smooth", type=float, default=None, metavar="FIXES",
+                   help="the distance along the line is worked out from the positions smoothed over this many position fixes (default 15; 0 = the raw "
+                        "positions). A noisy fix (USBL) otherwise adds its jitter to the distance and the picture comes out several times too long")
     p.add_argument("--guide", choices=("none", "altitude"), default="none",
                    help="seabed pick: altitude = keep the pick near the sonar altitude recorded in each ping (JSF), so it cannot jump to a stronger "
                         "reflector below the seabed; none (default) = the strongest continuous reflector")
