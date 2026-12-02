@@ -896,6 +896,21 @@ Tested on synthetic files only, never on a real SEG-Y or JSF sub-bottom line. Wh
 can, the first 3600 bytes of the SEG-Y) so the reader can be fixed. The JSF start depth is taken as a delay and the JSF sound speed field is not used:
 both are unconfirmed for sub-bottom. Details of the data layer: `docs/sbp.md`.
 
+### Sub-bottom window: correct the seabed pick by hand (`sbpgui`)
+
+```
+python -m pip install PySide6
+python -m sidescan sbpgui "C:\SSS Kits\Data\WERRIBEE-S2A1_05-OS-B4-L150.001.jsf"
+python -m sidescan sbpgui --selftest "C:\SSS Kits\Data\WERRIBEE-S2A1_05-OS-B4-L150.001.jsf"
+```
+
+A window with the section, the automatic pick on it, and tools to correct it: **Draw** (drag along the seabed), **Polyline** (click points,
+double click to finish), **Restore** (drag a range to get the automatic pick back), **Snap to reflector** (pulls what you draw onto the strongest
+reflector near it), smooth, fill gaps, undo and redo (Ctrl+Z, Ctrl+Y). The pick is saved beside the data as `<file>.sbppick.json` (Ctrl+S, and
+automatically every minute); the data file is never changed. **Export CSV** writes the pick with an `edited` column. Needs PySide6
+(`pip install PySide6`); the rest of the toolkit does not. **Status: the editing logic is tested without a screen; the Qt window itself had not
+been run when it was written. Run `--selftest` first and send the output if anything is marked FAILED.** Details: `docs/sbp_gui.md`.
+
 ## Speed pass on the conditioning stages (`docs/speed.md`)
 
 The seabed pick, the angle flattening, destripe, nadir fill and the navigation filter were rewritten to be faster with the same numbers: the old

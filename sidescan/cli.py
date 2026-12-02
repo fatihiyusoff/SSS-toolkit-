@@ -1057,6 +1057,29 @@ def cmd_gui(args) -> int:
     return launch(args.path)
 
 
+def cmd_sbpgui(args) -> int:
+    """The sub-bottom window (needs PySide6): look at a line and correct the seabed pick by hand."""
+    try:
+        import PySide6  # noqa: F401
+    except ImportError:
+        print("The sub-bottom window needs PySide6. Install it with:  python -m pip install PySide6", file=sys.stderr)
+        return 2
+    kw = dict(velocity=args.velocity, subsystem=args.subsystem, step=max(1, int(args.step)), max_traces=args.max_traces)
+    if args.selftest:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # no window appears on the screen
+        from . import sbpqt
+
+        png = args.selftest_png
+        ok, lines = sbpqt.selftest(args.file, png=png, **kw)
+        print("\n".join(lines))
+        print(f"picture of the window: {os.path.abspath(png)}" if png and os.path.isfile(png) else "no picture was written")
+        print("SELF-TEST PASSED" if ok else "SELF-TEST FAILED")
+        return 0 if ok else 1
+    from . import sbpqt
+
+    return sbpqt.launch(args.file, **kw)
+
+
 def cmd_nav(args) -> int:
     fmt = detect_format(args.file)
     seen = set()
@@ -1338,6 +1361,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     p = sub.add_parser("gui", help="open the desktop window (browse a folder, pick a file, run, preview)")
     p.add_argument("path", nargs="?", help="optional folder or file to open at start")
     p.set_defaults(func=cmd_gui)
+
+    p = sub.add_parser("sbpgui", help="sub-bottom window: see a line (JSF or SEG-Y) and correct the seabed pick by hand (needs PySide6)")
+    p.add_argument("file", nargs="?", help=".jsf / .sgy / .segy line to open at start")
+    p.add_argument("--subsystem", type=int, default=0, help="JSF: the sub-bottom subsystem (default 0)")
+    p.add_argument("--step", type=int, default=1, help="read every N-th trace (long lines)")
+    p.add_argument("--max-traces", type=int, default=None, help="read only the first N traces")
+    p.add_argument("--velocity", type=float, default=1500.0, help="sound velocity for depths, m/s (default 1500)")
+    p.add_argument("--selftest", action="store_true", help="open the window without showing it, drive it with the mouse, print what worked, and exit")
+    p.add_argument("--selftest-png", default="sbpgui_selftest.png", metavar="FILE", help="with --selftest: where to write a picture of the window")
+    p.set_defaults(func=cmd_sbpgui)
 
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.WARNING if args.verbose else logging.ERROR, format="%(levelname)s %(message)s")

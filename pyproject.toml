@@ -11,6 +11,7 @@ dependencies = ["numpy", "scipy", "pillow", "matplotlib", "tifffile"]
 
 [project.optional-dependencies]
 test = ["pytest"]
+gui = ["PySide6"]
 
 [project.scripts]
 sidescan = "sidescan.cli:main"
