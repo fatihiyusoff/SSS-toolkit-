@@ -748,8 +748,10 @@ at a time, 128.6 s with `--workers 4` (GeoTIFF byte-identical, same peak memory 
 (build mosaic 44.9 s to 20.6 s). That first numba run used the compiled navigation smoother too, and its mosaic was **not** byte-identical:
 18 of 2.6 billion pixels differed (9 pairs of neighbours, at most 22 grey levels). The compiled smoother agrees with the NumPy one to
 rounding, not bit for bit, and a track that differs in its last digits moves a few samples into the next pixel. So `--engine numba` now
-leaves the smoother in NumPy (it saved about 4 s) and `--nav-numba` turns it on. Whether the mosaic is then byte-identical on that line
-has still to be checked on the PC: compare with `fc /b` or with a pixel comparison.
+leaves the smoother in NumPy (it saved about 4 s) and `--nav-numba` turns it on. Checked on the same 2.1 GB line with the new code
+(`--workers 4 --engine numba --zlib-level 1`): 84.5 s in total (read headers 2.4 s, gain conditioning 37.2 s, build mosaic 22.8 s, write 15.2 s),
+peak 6.0 GB, and a pixel comparison with the first default-engine mosaic found 0 differing pixels of 2,638,577,694 (the files differ in
+bytes only because of the compression level). One line and one run, so compare the first mosaic of any new kind of data the same way.
 
 ## Several tiles at once (`--workers`)
 
