@@ -1012,10 +1012,15 @@ def cmd_sbp(args) -> int:
         d = pick.depth_m(args.velocity)
         with open(path, "w", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh)
-            w.writerow(["trace", "time_utc", "x", "y", "twt_ms", f"depth_m_at_{args.velocity:g}", "amplitude"])
+            from . import sbpedit as _sbpedit
+
+            sb = _sbpedit.seabed_depth_m(tr, pick.twt_s, args.velocity)
+            w.writerow(["trace", "time_utc", "x", "y", "twt_ms", f"depth_m_at_{args.velocity:g}"] + ([] if sb is None else ["sensor_depth_m", "seabed_depth_m"]) + ["amplitude"])
             for i in range(tr.n_traces):
-                w.writerow([int(tr.trace_index[i]), _iso(float(tr.time[i])), f"{tr.x[i]:.8f}", f"{tr.y[i]:.8f}",
-                            f"{pick.twt_s[i] * 1e3:.3f}", f"{d[i]:.2f}", f"{pick.amplitude[i]:.4g}"])
+                row = [int(tr.trace_index[i]), _iso(float(tr.time[i])), f"{tr.x[i]:.8f}", f"{tr.y[i]:.8f}", f"{pick.twt_s[i] * 1e3:.3f}", f"{d[i]:.2f}"]
+                if sb is not None:
+                    row += [f"{tr.aux['sensor_depth_m'][i]:.2f}", f"{sb[i]:.2f}"]
+                w.writerow(row + [f"{pick.amplitude[i]:.4g}"])
         outs.append(path)
     if not args.no_image:
         with profiling.stage("image"):

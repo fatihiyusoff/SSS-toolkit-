@@ -48,3 +48,11 @@ any test.
 
 Limits: the picture is averaged to at most 4000 columns by 1600 rows (zooming does not add detail beyond that); snapping needs the envelope of
 the whole line in memory (traces x samples x 4 bytes; a line over 1.5 GB asks for `--step`); the section is shown in two-way time only.
+
+## Seabed depth
+
+When the file has the sonar's own depth (JSF: the pressure depth in each ping, `sensor_depth_m`), the CSV gets two more columns before
+`edited`: `sensor_depth_m` and `seabed_depth_m` = sensor depth + `velocity x twt / 2`, the depth of the pick below the sea surface. The status
+line shows the same for the pick under the cursor. `sbp --pick-csv` writes the same columns. Not corrected for tide, for any offset between
+the pressure sensor and the transducer, or for a sound speed other than `--velocity`; the JSF depth field (offset 136, millimetres) is taken
+as the sonar's depth, which is unconfirmed against another source. Check it against the multibeam before relying on it.

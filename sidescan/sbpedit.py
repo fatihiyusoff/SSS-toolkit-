@@ -308,16 +308,33 @@ def _iso(t: float) -> str:
     return _dt.datetime.fromtimestamp(float(t), _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
+def seabed_depth_m(traces, twt_s, velocity: float = DEFAULT_VELOCITY) -> Optional[np.ndarray]:
+    """Depth of the pick below the sea surface: the sonar's own depth (the pressure depth in the JSF pings, ``aux["sensor_depth_m"]``) plus the
+    distance from the sonar to the pick, ``velocity x twt / 2``. None when the file has no sonar depth. Not corrected for tide, for an offset
+    between the pressure sensor and the transducer, or for a sound speed other than ``velocity``."""
+    sd = traces.aux.get("sensor_depth_m")
+    if sd is None or not np.isfinite(sd).any():
+        return None
+    return twt_to_depth(np.asarray(twt_s, np.float64), velocity, np.asarray(sd, np.float64))
+
+
 def write_pick_csv(path: str, traces, editor: PickEditor, velocity: float = DEFAULT_VELOCITY) -> str:
-    """The pick as a CSV: the columns of ``sidescan sbp --pick-csv`` plus ``edited`` (1 where it was changed by hand)."""
+    """The pick as a CSV: the columns of ``sidescan sbp --pick-csv`` plus ``edited`` (1 where it was changed by hand). If the file has the
+    sonar's depth, ``sensor_depth_m`` and ``seabed_depth_m`` (depth below the sea surface, see :func:`seabed_depth_m`) come before ``edited``."""
     d = editor.depth_m(velocity)
+    sb = seabed_depth_m(traces, editor.twt, velocity)
+    head = ["trace", "time_utc", "x", "y", "twt_ms", f"depth_m_at_{velocity:g}"] + ([] if sb is None else ["sensor_depth_m", "seabed_depth_m"]) + ["edited"]
     with open(path, "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
-        w.writerow(["trace", "time_utc", "x", "y", "twt_ms", f"depth_m_at_{velocity:g}", "edited"])
+        w.writerow(head)
         for i in range(editor.n_traces):
             tw = editor.twt[i]
-            w.writerow([int(traces.trace_index[i]), _iso(float(traces.time[i])), f"{traces.x[i]:.8f}", f"{traces.y[i]:.8f}",
-                        "" if not np.isfinite(tw) else f"{tw * 1e3:.3f}", "" if not np.isfinite(d[i]) else f"{d[i]:.2f}", int(editor.edited[i])])
+            row = [int(traces.trace_index[i]), _iso(float(traces.time[i])), f"{traces.x[i]:.8f}", f"{traces.y[i]:.8f}",
+                   "" if not np.isfinite(tw) else f"{tw * 1e3:.3f}", "" if not np.isfinite(d[i]) else f"{d[i]:.2f}"]
+            if sb is not None:
+                sd = traces.aux["sensor_depth_m"][i]
+                row += ["" if not np.isfinite(sd) else f"{sd:.2f}", "" if not np.isfinite(sb[i]) else f"{sb[i]:.2f}"]
+            w.writerow(row + [int(editor.edited[i])])
     return path
 
 

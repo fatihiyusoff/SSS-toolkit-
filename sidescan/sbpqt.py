@@ -277,7 +277,8 @@ class SectionView(QtWidgets.QWidget):
         parts.append(f"{i['twt_ms']:.2f} ms")
         parts.append(f"{i['depth_m']:.1f} m below the sonar")
         if "pick_ms" in i:
-            parts.append(f"pick {i['pick_ms']:.2f} ms / {i['pick_depth_m']:.1f} m" + (" (edited)" if i["edited"] else ""))
+            parts.append(f"pick {i['pick_ms']:.2f} ms / {i['pick_depth_m']:.1f} m below the sonar"
+                         + (f" = seabed {i['seabed_depth_m']:.1f} m" if "seabed_depth_m" in i else "") + (" (edited)" if i["edited"] else ""))
         if "altitude_m" in i:
             parts.append(f"altitude {i['altitude_m']:.1f} m")
         self.cursorText.emit("   |   ".join(parts))

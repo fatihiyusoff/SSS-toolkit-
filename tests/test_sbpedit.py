@@ -224,3 +224,16 @@ def test_drawing_with_snap_is_one_step_of_the_undo_list():
     assert n == 81
     assert np.median(np.abs(ed.twt[10:91] - truth[10:91])) < 1.5 * DT
     assert ed.undo() and not ed.can_undo and np.allclose(ed.twt, 0.02)
+
+
+def test_seabed_depth_is_the_sonar_depth_plus_the_distance_to_the_pick(tmp_path):
+    tr, truth = synth_section(n_traces=10)
+    assert sbpedit.seabed_depth_m(tr, truth) is None  # no sonar depth in the file: nothing to add
+    tr.aux["sensor_depth_m"] = np.linspace(1000.0, 1009.0, 10)
+    sb = sbpedit.seabed_depth_m(tr, np.full(10, 0.040), 1500.0)
+    assert np.allclose(sb, np.linspace(1000.0, 1009.0, 10) + 30.0)
+    ed = PickEditor(np.full(10, 0.040))
+    ed.twt[3] = np.nan
+    rows = open(sbpedit.write_pick_csv(str(tmp_path / "p.csv"), tr, ed, 1500.0)).read().splitlines()
+    assert rows[0] == "trace,time_utc,x,y,twt_ms,depth_m_at_1500,sensor_depth_m,seabed_depth_m,edited"
+    assert rows[1].split(",")[-3:] == ["1000.00", "1030.00", "0"] and rows[4].split(",")[4] == ""

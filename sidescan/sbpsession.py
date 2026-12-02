@@ -213,6 +213,9 @@ class SbpSession:
         if np.isfinite(p):
             out["pick_ms"] = float(p * 1e3)
             out["pick_depth_m"] = float(sbp.twt_to_depth(p, self.velocity))
+            sb = sbpedit.seabed_depth_m(self.traces.subset(slice(i, i + 1)), [p], self.velocity)
+            if sb is not None and np.isfinite(sb[0]):
+                out["seabed_depth_m"] = float(sb[0])
             out["edited"] = bool(self.editor.edited[i])
         if self.has_altitude:
             a = self.traces.aux["altitude_m"][i]
