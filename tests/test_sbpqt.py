@@ -128,3 +128,13 @@ def test_render_options_change_the_picture(window):
     im = window.session.render(**window._render_args())
     window.view.set_image(im, "magma", keep_view=True)
     assert not np.array_equal(before, im.pixels)
+
+
+def test_selftest_on_a_real_file_writes_nothing_beside_it(app, tmp_path):
+    tr, _ = synthetic_traces(n_traces=260, seed=5)
+    path = str(tmp_path / "line.sgy")
+    sbp.to_segy(tr, path)
+    before = sorted(os.listdir(tmp_path))
+    ok, lines = sbpqt.selftest(path, png=str(tmp_path.parent / "st.png"))
+    assert ok, "\n".join(lines)
+    assert sorted(os.listdir(tmp_path)) == before

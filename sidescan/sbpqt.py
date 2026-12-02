@@ -790,12 +790,14 @@ def selftest(path: Optional[str] = None, png: Optional[str] = None, **kw) -> Tup
 
     app = _app()
     win = SbpWindow(**kw)
+    win._autosave.stop()
     state: dict = {}
 
     def load() -> Optional[str]:
         if path:
             ses = SbpSession.from_file(path, subsystem=kw.get("subsystem", 0), step=kw.get("step", 1), max_traces=kw.get("max_traces"),
                                        velocity=kw.get("velocity", 1500.0), use_sidecar=False)
+            ses.source = ""  # the test draws on the line: nothing may be written beside the user's data (no automatic save, no sidecar)
         else:
             tr, truth = synthetic_traces(n_traces=300)
             ses = SbpSession(tr)
